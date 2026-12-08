@@ -1,0 +1,539 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Real-silicon Mod 2 end-to-end verification & benchmark suite for FlashInferGaudi."""
+
+from __future__ import annotations
+
+import math
+import os
+import time
+from typing import List, Tuple
+
+import numpy as np
+import pytest
+
+import flashinfer_gaudi as fig
+from flashinfer_gaudi.device import bf16_u16_bytes_to_numpy_f32, float32_to_bf16_u16_bytes
+
+MODULE_ID = int(os.environ.get("FLASHINFER_GAUDI_MODULE_ID", "2"))
+
+pytestmark = pytest.mark.skipif(
+    not fig.has_device_support(),
+    reason="libflashinfer_gaudi.so built without Gaudi2 device support",
+)
+
+
+def quantize_bf16_f32(arr: np.ndarray) -> np.ndarray:
+    """Round FP32 array to exact BF16 values represented in FP32 for apples-to-apples FP64 reference."""
+    return bf16_u16_bytes_to_numpy_f32(float32_to_bf16_u16_bytes(arr), arr.shape)
+
+
+def sdpa_ref_f64(
+    q_nhd: np.ndarray,
+    k_nhd: np.ndarray,
+    v_nhd: np.ndarray,
+    *,
+    causal: bool = True,
+    window_left: int = -1,
+    sm_scale: float | None = None,
+    logits_soft_cap: float = 0.0,
+) -> np.ndarray:
+    """Exact FP64 GQA attention reference with FlashInfer bottom-right causal & window_left semantics."""
+    q_len, h_q, d = q_nhd.shape
+    kv_len, h_kv, _ = k_nhd.shape
+    g = h_q // h_kv
+    scale = (1.0 / math.sqrt(float(d))) if sm_scale is None else float(sm_scale)
+    q_start = (kv_len - q_len) if causal else 0
+
+    q64 = q_nhd.astype(np.float64)
+    k64 = k_nhd.astype(np.float64)
+    v64 = v_nhd.astype(np.float64)
+    out = np.zeros((q_len, h_q, d), dtype=np.float64)
+
+    q_pos = np.arange(q_len, dtype=np.int64)[:, None] + q_start
+    k_pos = np.arange(kv_len, dtype=np.int64)[None, :]
+    mask = np.ones((q_len, kv_len), dtype=bool)
+    if causal:
+        mask &= (k_pos <= q_pos)
+    if window_left >= 0:
+        mask &= (k_pos >= (q_pos - window_left))
+
+    for hk in range(h_kv):
+        kh = k64[:, hk, :]  # [kv_len, D]
+        vh = v64[:, hk, :]  # [kv_len, D]
+        for gi in range(g):
+            hq = hk * g + gi
+            scores = (q64[:, hq, :] @ kh.T) * scale
+            if logits_soft_cap > 0.0:
+                scores = logits_soft_cap * np.tanh(scores / logits_soft_cap)
+            scores = np.where(mask, scores, -np.inf)
+            m = np.max(scores, axis=-1, keepdims=True)
+            valid_row = np.isfinite(m)
+            safe_m = np.where(valid_row, m, 0.0)
+            p = np.where(mask, np.exp(scores - safe_m), 0.0)
+            denom = np.sum(p, axis=-1, keepdims=True)
+            probs = np.where(denom > 0.0, p / np.where(denom > 0.0, denom, 1.0), 0.0)
+            out[:, hq, :] = probs @ vh
+    return out
+
+
+def assert_close_f64(got: np.ndarray, ref: np.ndarray, atol: float = 2.5e-2, label: str = "") -> float:
+    assert got.shape == ref.shape
+    assert np.all(np.isfinite(got)), f"{label}: non-finite values detected"
+    max_abs = float(np.max(np.abs(got.astype(np.float64) - ref)))
+    assert max_abs <= atol, f"{label}: max_abs={max_abs:.5g} > atol={atol}"
+    return max_abs
+
+
+@pytest.fixture(scope="module")
+def gaudi_ctx():
+    with fig.GaudiContext(module_id=MODULE_ID) as ctx:
+        yield ctx
+
+
+def _make_shuffled_pages(num_pages: int, stride: int = 37, offset: int = 11) -> List[int]:
+    assert math.gcd(stride, num_pages) == 1
+    return [(i * stride + offset) % num_pages for i in range(num_pages)]
+
+
+def test_prefill_nhd_and_hnd_append_and_parity(gaudi_ctx: fig.GaudiContext):
+    """Ragged 4-request extend/prefill + append_paged_kv_cache: NHD vs HND 0-diff bit parity + 100% FP64."""
+    rng = np.random.default_rng(42)
+    h_q, h_kv, d = 32, 4, 128  # Real Qwen3-30B-A3B head geometry (G=8)
+    page_size = 16
+    specs = [
+        (1, 64),     # short decode
+        (1, 580),    # multi-tile decode
+        (29, 350),   # unaligned chunked extend
+        (160, 512),  # multi-tile prefill
+    ]
+    num_pages = 128
+    perm = _make_shuffled_pages(num_pages, stride=37, offset=11)
+
+    qo_indptr = [0]
+    kv_indptr = [0]
+    kv_indices: List[int] = []
+    last_page_len: List[int] = []
+    seq_lens: List[int] = []
+    append_indptr = [0]
+    q_list, k_list, v_list = [], [], []
+
+    pcur = 0
+    for q_len, kv_len in specs:
+        np_req = (kv_len + page_size - 1) // page_size
+        qo_indptr.append(qo_indptr[-1] + q_len)
+        kv_indptr.append(kv_indptr[-1] + np_req)
+        kv_indices.extend(perm[pcur : pcur + np_req])
+        pcur += np_req
+        rem = kv_len % page_size
+        last_page_len.append(page_size if rem == 0 else rem)
+        seq_lens.append(kv_len)
+        append_indptr.append(append_indptr[-1] + kv_len)
+
+        q_list.append(quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(q_len, h_q, d)).astype(np.float32)))
+        k_list.append(quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(kv_len, h_kv, d)).astype(np.float32)))
+        v_list.append(quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(kv_len, h_kv, d)).astype(np.float32)))
+
+    q_packed = np.concatenate(q_list, axis=0)
+    k_all = np.concatenate(k_list, axis=0)
+    v_all = np.concatenate(v_list, axis=0)
+    bi, pos = fig.get_batch_indices_positions(append_indptr, seq_lens, nnz=k_all.shape[0])
+
+    d_q = gaudi_ctx.from_float32(q_packed, dtype="bfloat16")
+    d_k_in = gaudi_ctx.from_float32(k_all, dtype="bfloat16")
+    d_v_in = gaudi_ctx.from_float32(v_all, dtype="bfloat16")
+    ws = gaudi_ctx.empty((4 * 1024 * 1024,), dtype="uint8")
+
+    # NHD path
+    kc_nhd = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+    vc_nhd = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+    fig.append_paged_kv_cache(
+        d_k_in, d_v_in, bi, pos, (kc_nhd, vc_nhd),
+        kv_indices, kv_indptr, last_page_len, kv_layout="NHD",
+    )
+    w_nhd = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+    info_nhd = w_nhd.plan(
+        qo_indptr, kv_indptr, kv_indices, last_page_len,
+        h_q, h_kv, d, page_size, causal=True,
+    )
+    out_nhd = gaudi_ctx.empty(q_packed.shape, dtype="bfloat16")
+    out_nhd.fill_u32(0x7FC17FC1)
+    w_nhd.run(d_q, (kc_nhd, vc_nhd), out=out_nhd)
+    gaudi_ctx.synchronize()
+
+    # HND path (reuses same workspace cleanly via race-free wait)
+    kc_hnd = gaudi_ctx.zeros((num_pages, h_kv, page_size, d), dtype="bfloat16")
+    vc_hnd = gaudi_ctx.zeros((num_pages, h_kv, page_size, d), dtype="bfloat16")
+    fig.append_paged_kv_cache(
+        d_k_in, d_v_in, bi, pos, (kc_hnd, vc_hnd),
+        kv_indices, kv_indptr, last_page_len, kv_layout="HND",
+    )
+    w_hnd = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="HND")
+    info_hnd = w_hnd.plan(
+        qo_indptr, kv_indptr, kv_indices, last_page_len,
+        h_q, h_kv, d, page_size, causal=True,
+    )
+    out_hnd = gaudi_ctx.empty(q_packed.shape, dtype="bfloat16")
+    out_hnd.fill_u32(0x7FC27FC2)
+    w_hnd.run(d_q, (kc_hnd, vc_hnd), out=out_hnd)
+    gaudi_ctx.synchronize()
+
+    assert info_nhd.num_segments == 1 and info_hnd.num_segments == 1
+    assert info_nhd.max_sram_bytes <= gaudi_ctx.sram_capacity
+    u16_nhd = out_nhd.to_numpy_u16()
+    u16_hnd = out_hnd.to_numpy_u16()
+    assert int(np.sum(u16_nhd != u16_hnd)) == 0, "NHD vs HND paged attention must be bit-identical"
+
+    got = out_nhd.to_numpy_f32()
+    for i, (q_len, _kv_len) in enumerate(specs):
+        s0, s1 = qo_indptr[i], qo_indptr[i + 1]
+        ref = sdpa_ref_f64(q_list[i], k_list[i], v_list[i], causal=True)
+        assert_close_f64(got[s0:s1], ref, atol=2.5e-2, label=f"prefill req#{i}")
+
+
+def test_decode_wrapper_heterogeneous_batch(gaudi_ctx: fig.GaudiContext):
+    """BatchDecodeWithPagedKVCacheWrapper over 8 heterogeneous decode requests (kv=17..4096, G=8)."""
+    rng = np.random.default_rng(123)
+    h_q, h_kv, d = 32, 4, 128
+    page_size = 16
+    kv_lens = [17, 64, 129, 256, 513, 1024, 2048, 4096]
+    num_pages = 600
+    perm = _make_shuffled_pages(num_pages, stride=59, offset=13)
+
+    kv_indptr = [0]
+    kv_indices: List[int] = []
+    last_page_len: List[int] = []
+    append_indptr = [0]
+    q_list, k_list, v_list = [], [], []
+
+    pcur = 0
+    for kv_len in kv_lens:
+        np_req = (kv_len + page_size - 1) // page_size
+        kv_indptr.append(kv_indptr[-1] + np_req)
+        kv_indices.extend(perm[pcur : pcur + np_req])
+        pcur += np_req
+        rem = kv_len % page_size
+        last_page_len.append(page_size if rem == 0 else rem)
+        append_indptr.append(append_indptr[-1] + kv_len)
+        q_list.append(quantize_bf16_f32(rng.uniform(-0.6, 0.6, size=(1, h_q, d)).astype(np.float32)))
+        k_list.append(quantize_bf16_f32(rng.uniform(-0.6, 0.6, size=(kv_len, h_kv, d)).astype(np.float32)))
+        v_list.append(quantize_bf16_f32(rng.uniform(-0.6, 0.6, size=(kv_len, h_kv, d)).astype(np.float32)))
+
+    q_dec = np.concatenate(q_list, axis=0)  # [8, 32, 128]
+    k_all = np.concatenate(k_list, axis=0)
+    v_all = np.concatenate(v_list, axis=0)
+    bi, pos = fig.get_batch_indices_positions(append_indptr, kv_lens, nnz=k_all.shape[0])
+
+    d_q = gaudi_ctx.from_float32(q_dec, dtype="bfloat16")
+    d_k = gaudi_ctx.from_float32(k_all, dtype="bfloat16")
+    d_v = gaudi_ctx.from_float32(v_all, dtype="bfloat16")
+    ws = gaudi_ctx.empty((4 * 1024 * 1024,), dtype="uint8")
+
+    for layout in ("NHD", "HND"):
+        kc_shape = (num_pages, page_size, h_kv, d) if layout == "NHD" else (num_pages, h_kv, page_size, d)
+        kc = gaudi_ctx.zeros(kc_shape, dtype="bfloat16")
+        vc = gaudi_ctx.zeros(kc_shape, dtype="bfloat16")
+        fig.append_paged_kv_cache(
+            d_k, d_v, bi, pos, (kc, vc), kv_indices, kv_indptr, last_page_len, kv_layout=layout,
+        )
+        w = fig.BatchDecodeWithPagedKVCacheWrapper(ws, kv_layout=layout)
+        info = w.plan(kv_indptr, kv_indices, last_page_len, h_q, h_kv, d, page_size)
+        assert info.tile_q == 1 and info.tile_k == 1024
+        out = gaudi_ctx.empty(q_dec.shape, dtype="bfloat16")
+        out.fill_u32(0x7FC07FC0)
+        w.run(d_q, (kc, vc), out=out)
+        gaudi_ctx.synchronize()
+        got = out.to_numpy_f32()
+        for i in range(len(kv_lens)):
+            ref = sdpa_ref_f64(q_list[i], k_list[i], v_list[i], causal=True)
+            assert_close_f64(got[i : i + 1], ref, atol=2.5e-2, label=f"decode {layout} req#{i}")
+
+
+def test_sliding_window_non_causal_and_softcap(gaudi_ctx: fig.GaudiContext):
+    """Exact verification of window_left=0/63, causal=False, and logits_soft_cap=30.0."""
+    rng = np.random.default_rng(777)
+    h_q, h_kv, d = 16, 4, 128
+    page_size, q_len, kv_len = 16, 80, 220
+    num_pages = 32
+    pages = _make_shuffled_pages(num_pages, stride=5, offset=3)[: (kv_len + page_size - 1) // page_size]
+    rem = kv_len % page_size
+    last_len = [page_size if rem == 0 else rem]
+
+    q_np = quantize_bf16_f32(rng.uniform(-0.8, 0.8, size=(q_len, h_q, d)).astype(np.float32))
+    k_np = quantize_bf16_f32(rng.uniform(-0.8, 0.8, size=(kv_len, h_kv, d)).astype(np.float32))
+    v_np = quantize_bf16_f32(rng.uniform(-0.8, 0.8, size=(kv_len, h_kv, d)).astype(np.float32))
+
+    d_q = gaudi_ctx.from_float32(q_np, dtype="bfloat16")
+    d_k = gaudi_ctx.from_float32(k_np, dtype="bfloat16")
+    d_v = gaudi_ctx.from_float32(v_np, dtype="bfloat16")
+    kc = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+    vc = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+    bi, pos = fig.get_batch_indices_positions([0, kv_len], [kv_len], nnz=kv_len)
+    fig.append_paged_kv_cache(d_k, d_v, bi, pos, (kc, vc), pages, [0, len(pages)], last_len)
+    ws = gaudi_ctx.empty((1 * 1024 * 1024,), dtype="uint8")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+
+    cases = [
+        ("window_left=0", dict(causal=True, window_left=0, logits_soft_cap=0.0)),
+        ("window_left=63", dict(causal=True, window_left=63, logits_soft_cap=0.0)),
+        ("non_causal", dict(causal=False, window_left=-1, logits_soft_cap=0.0)),
+        ("softcap=30", dict(causal=True, window_left=-1, logits_soft_cap=30.0)),
+    ]
+    for label, kwargs in cases:
+        w.plan([0, q_len], [0, len(pages)], pages, last_len, h_q, h_kv, d, page_size, **kwargs)
+        out = gaudi_ctx.empty(q_np.shape, dtype="bfloat16")
+        out.fill_u32(0x7FC07FC0)
+        w.run(d_q, (kc, vc), out=out)
+        gaudi_ctx.synchronize()
+        ref = sdpa_ref_f64(q_np, k_np, v_np, **kwargs)
+        assert_close_f64(out.to_numpy_f32(), ref, atol=2.5e-2, label=label)
+
+
+def test_multi_layer_zero_recompile_reuse_and_step_swap(gaudi_ctx: fig.GaudiContext):
+    """Single plan() -> 8 distinct unsynced layers run() -> immediate step 2 plan() reusing same workspace."""
+    rng = np.random.default_rng(2026)
+    h_q, h_kv, d = 16, 4, 128
+    page_size, num_pages, num_layers = 16, 64, 8
+    specs = [(1, 140), (24, 210)]
+    perm = _make_shuffled_pages(num_pages, stride=19, offset=5)
+    qo_indptr = [0, 1, 25]
+    kv_indptr = [0, 9, 23]  # 140->9 pages, 210->14 pages
+    kv_indices = perm[:23]
+    last_page_len = [12, 2]
+    seq_lens = [140, 210]
+    bi, pos = fig.get_batch_indices_positions([0, 140, 350], seq_lens, nnz=350)
+    slots_host = fig.build_append_slots(
+        bi, pos, kv_indptr, kv_indices, last_page_len, page_size, h_kv, num_pages, "NHD",
+    )
+    d_slots = gaudi_ctx.from_int32(slots_host)
+
+    ws = gaudi_ctx.empty((2 * 1024 * 1024,), dtype="uint8")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+    w.plan(qo_indptr, kv_indptr, kv_indices, last_page_len, h_q, h_kv, d, page_size, causal=True)
+
+    layer_data = []
+    for _ in range(num_layers):
+        q0 = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(1, h_q, d)).astype(np.float32))
+        q1 = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(24, h_q, d)).astype(np.float32))
+        k0 = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(140, h_kv, d)).astype(np.float32))
+        k1 = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(210, h_kv, d)).astype(np.float32))
+        v0 = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(140, h_kv, d)).astype(np.float32))
+        v1 = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(210, h_kv, d)).astype(np.float32))
+        dq = gaudi_ctx.from_float32(np.concatenate([q0, q1], axis=0), dtype="bfloat16")
+        dk = gaudi_ctx.from_float32(np.concatenate([k0, k1], axis=0), dtype="bfloat16")
+        dv = gaudi_ctx.from_float32(np.concatenate([v0, v1], axis=0), dtype="bfloat16")
+        kc = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+        vc = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+        out = gaudi_ctx.empty((25, h_q, d), dtype="bfloat16")
+        out.fill_u32(0x7FC07FC0)
+        layer_data.append((q0, q1, k0, k1, v0, v1, dq, dk, dv, kc, vc, out))
+
+    # Enqueue ALL 8 layers back-to-back with ZERO host syncs!
+    for _, _, _, _, _, _, dq, dk, dv, kc, vc, out in layer_data:
+        fig.append_paged_kv_cache_with_slots(dk, dv, d_slots, (kc, vc), kv_layout="NHD")
+        w.run(dq, (kc, vc), out=out)
+
+    # Immediately re-plan step 2 on the SAME workspace WITHOUT manual sync first!
+    # plan() must automatically wait for step 1's last_run_ev before overwriting ws.
+    q2_np = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(32, h_q, d)).astype(np.float32))
+    k2_np = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(96, h_kv, d)).astype(np.float32))
+    v2_np = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(96, h_kv, d)).astype(np.float32))
+    dq2 = gaudi_ctx.from_float32(q2_np, dtype="bfloat16")
+    dk2 = gaudi_ctx.from_float32(k2_np, dtype="bfloat16")
+    dv2 = gaudi_ctx.from_float32(v2_np, dtype="bfloat16")
+    kc2 = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+    vc2 = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+    pages2 = perm[30:36]
+    bi2, pos2 = fig.get_batch_indices_positions([0, 96], [96], nnz=96)
+    fig.append_paged_kv_cache(dk2, dv2, bi2, pos2, (kc2, vc2), pages2, [0, 6], [16])
+    w.plan([0, 32], [0, 6], pages2, [16], h_q, h_kv, d, page_size, causal=True)
+    out2 = w.run(dq2, (kc2, vc2))
+    gaudi_ctx.synchronize()
+
+    for li, (q0, q1, k0, k1, v0, v1, *_rest, out) in enumerate(layer_data):
+        got = out.to_numpy_f32()
+        assert_close_f64(got[0:1], sdpa_ref_f64(q0, k0, v0), atol=2.5e-2, label=f"layer{li} req0")
+        assert_close_f64(got[1:25], sdpa_ref_f64(q1, k1, v1), atol=2.5e-2, label=f"layer{li} req1")
+    assert_close_f64(out2.to_numpy_f32(), sdpa_ref_f64(q2_np, k2_np, v2_np), atol=2.5e-2, label="step2")
+
+
+def test_long_sequence_16k_multisegment_paged(gaudi_ctx: fig.GaudiContext):
+    """16,384-token multi-segment paged prefill (3 GraphExec segments) with Q/K-sensitive full-buffer audit."""
+    s, h_q, h_kv, d = 16384, 16, 4, 128
+    page_size = 64
+    num_pages = s // page_size
+    pages = _make_shuffled_pages(num_pages, stride=53, offset=7)
+
+    # Analytic Q/K-sensitive pattern: K[:,:,0] = +k/-k alternating, V = 1.0/5.0, Q[:,:,0] = q_val.
+    # Completely distinguishes correct execution from ignored Q/K (which outputs 3.0) or stale bindings.
+    def make_analytic_buffers(q_val: float, k_val: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        q = np.zeros((s, h_q, d), dtype=np.float32)
+        q[:, :, 0] = q_val
+        kc = np.zeros((num_pages, page_size, h_kv, d), dtype=np.float32)
+        vc = np.zeros((num_pages, page_size, h_kv, d), dtype=np.float32)
+        even_mask = (np.arange(page_size) & 1) == 0
+        # Since page_size=64 is even, token parity == offset parity inside every page!
+        k_pat = np.where(even_mask, k_val, -k_val).astype(np.float32)
+        v_pat = np.where(even_mask, 1.0, 5.0).astype(np.float32)
+        kc[:, :, :, 0] = k_pat[None, :, None]
+        vc[:, :, :, :] = v_pat[None, :, None, None]
+        return q, kc, vc
+
+    q_a, kc_a, vc_a = make_analytic_buffers(8.0, 1.0)
+    q_b, kc_b, vc_b = make_analytic_buffers(-16.0, 2.0)
+
+    dq_a = gaudi_ctx.from_float32(q_a, dtype="bfloat16")
+    dkc_a = gaudi_ctx.from_float32(kc_a, dtype="bfloat16")
+    dvc_a = gaudi_ctx.from_float32(vc_a, dtype="bfloat16")
+    dq_b = gaudi_ctx.from_float32(q_b, dtype="bfloat16")
+    dkc_b = gaudi_ctx.from_float32(kc_b, dtype="bfloat16")
+    dvc_b = gaudi_ctx.from_float32(vc_b, dtype="bfloat16")
+    out_a = gaudi_ctx.empty((s, h_q, d), dtype="bfloat16")
+    out_b = gaudi_ctx.empty((s, h_q, d), dtype="bfloat16")
+    out_a.fill_u32(0x7FC17FC1)
+    out_b.fill_u32(0x7FC27FC2)
+
+    ws = gaudi_ctx.empty((2 * 1024 * 1024,), dtype="uint8")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+    info = w.plan([0, s], [0, num_pages], pages, [page_size], h_q, h_kv, d, page_size, causal=True)
+    assert info.tile_q == 512 and info.tile_k == 512
+    assert info.num_segments == 3
+    assert info.max_sram_bytes <= gaudi_ctx.sram_capacity
+
+    # Launch Pass A and Pass B back-to-back unsynced!
+    w.run(dq_a, (dkc_a, dvc_a), out=out_a)
+    w.run(dq_b, (dkc_b, dvc_b), out=out_b)
+    gaudi_ctx.synchronize()
+
+    sc = 1.0 / math.sqrt(float(d))
+    L = np.arange(1, s + 1, dtype=np.float64)
+    n_even = ((L + 1) // 2).astype(np.float64)
+    n_odd = (L // 2).astype(np.float64)
+    for tag, out_buf, q_val, k_val in [("A", out_a, 8.0, 1.0), ("B", out_b, -16.0, 2.0)]:
+        got = out_buf.to_numpy_f32()
+        assert np.all(np.isfinite(got)), f"16K pass {tag}: non-finite output"
+        w_e = math.exp(q_val * k_val * sc)
+        w_o = math.exp(q_val * -k_val * sc)
+        exp_row = (n_even * w_e * 1.0 + n_odd * w_o * 5.0) / (n_even * w_e + n_odd * w_o)
+        err = np.max(np.abs(got.astype(np.float64) - exp_row[:, None, None]))
+        assert float(err) <= 3.5e-2, f"16K pass {tag}: max_abs={err:.5g}"
+
+
+def test_device_error_guards(gaudi_ctx: fig.GaudiContext):
+    """Fail-fast guards on workspace size, unplanned run, shape/page mismatch, and q==out alias."""
+    h_q, h_kv, d, page_size = 16, 4, 128, 16
+    tiny_ws = gaudi_ctx.empty((64,), dtype="uint8")
+    w_tiny = fig.BatchPrefillWithPagedKVCacheWrapper(tiny_ws)
+    with pytest.raises(ValueError, match="float_workspace_buffer too small"):
+        w_tiny.plan([0, 4], [0, 2], [0, 1], [16], h_q, h_kv, d, page_size)
+
+    ws = gaudi_ctx.empty((1 * 1024 * 1024,), dtype="uint8")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws)
+    q = gaudi_ctx.zeros((4, h_q, d), dtype="bfloat16")
+    kc = gaudi_ctx.zeros((4, page_size, h_kv, d), dtype="bfloat16")
+    vc = gaudi_ctx.zeros((4, page_size, h_kv, d), dtype="bfloat16")
+
+    with pytest.raises(RuntimeError, match="plan\\(\\) must be called"):
+        w.run(q, (kc, vc))
+
+    w.plan([0, 4], [0, 2], [2, 3], [16], h_q, h_kv, d, page_size)  # requires >= 4 pages
+    kc_small = gaudi_ctx.zeros((3, page_size, h_kv, d), dtype="bfloat16")
+    vc_small = gaudi_ctx.zeros((3, page_size, h_kv, d), dtype="bfloat16")
+    with pytest.raises(ValueError, match="require >= 4"):
+        w.run(q, (kc_small, vc_small))
+
+    # Cross-segment output alias guard blocks out overlapping q, k_cache, or workspace cleanly!
+    with pytest.raises(ValueError, match="must not overlap q"):
+        w.run(q, (kc, vc), out=q)
+
+    class _AliasOut:
+        def __init__(self, ptr: int):
+            self._ptr = ptr
+            self.shape = (4, h_q, d)
+            self.dtype = "bfloat16"
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def is_contiguous(self) -> bool:
+            return True
+
+    with pytest.raises(ValueError, match="must not overlap k_cache"):
+        w.run(q, (kc, vc), out=_AliasOut(kc.data_ptr()))
+    with pytest.raises(ValueError, match="must not overlap float_workspace_buffer"):
+        w.run(q, (kc, vc), out=_AliasOut(ws.data_ptr()))
+
+    # Subsequent valid run succeeds immediately!
+    out = w.run(q, (kc, vc))
+    gaudi_ctx.synchronize()
+    assert np.all(np.isfinite(out.to_numpy_f32()))
+
+
+def run_mod2_benchmark() -> None:
+    """Real Mod 2 end-to-end plan()/run() latency & SRAM watermark benchmark."""
+    with fig.GaudiContext(module_id=MODULE_ID) as ctx:
+        ws = ctx.empty((8 * 1024 * 1024,), dtype="uint8")
+        print(f"\n=== FlashInferGaudi Mod 2 Benchmark (module={MODULE_ID}, SRAM={ctx.sram_capacity / (1024**2):.1f} MiB) ===")
+
+        # 1. Decode sweep (Qwen3-30B-A3B geometry: H_q=32, H_kv=4, D=128)
+        for bs, kv_len in [(1, 1024), (1, 4096), (8, 1024), (16, 1024)]:
+            h_q, h_kv, d, ps = 32, 4, 128, 16
+            np_req = kv_len // ps
+            num_pages = bs * np_req
+            indptr = [i * np_req for i in range(bs + 1)]
+            indices = list(range(num_pages))
+            last_len = [ps] * bs
+            q = ctx.zeros((bs, h_q, d), dtype="bfloat16")
+            kc = ctx.zeros((num_pages, ps, h_kv, d), dtype="bfloat16")
+            vc = ctx.zeros((num_pages, ps, h_kv, d), dtype="bfloat16")
+            out = ctx.empty((bs, h_q, d), dtype="bfloat16")
+            w = fig.BatchDecodeWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+            t0 = time.perf_counter()
+            info = w.plan(indptr, indices, last_len, h_q, h_kv, d, ps)
+            plan_ms = (time.perf_counter() - t0) * 1e3
+            for _ in range(5):
+                w.run(q, (kc, vc), out=out)
+            ctx.synchronize()
+            iters = 32
+            t1 = time.perf_counter()
+            for _ in range(iters):
+                w.run(q, (kc, vc), out=out)
+            submit_us = (time.perf_counter() - t1) * 1e6 / iters
+            ctx.synchronize()
+            e2e_us = (time.perf_counter() - t1) * 1e6 / iters
+            print(
+                f"  Decode  B={bs:2d} kv={kv_len:4d} (G=8,D=128) | tile=({info.tile_q},{info.tile_k:4d}) | "
+                f"segs={info.num_segments} | SRAM={info.max_sram_bytes/(1024**2):5.2f}M | "
+                f"plan={plan_ms:5.2f}ms | host_submit={submit_us:5.1f}us | layer_e2e={e2e_us:7.1f}us"
+            )
+
+        # 2. Prefill sweep (8K & 16K paged causal, H_q=16, H_kv=4, D=128)
+        for s in (2048, 8192, 16384):
+            h_q, h_kv, d, ps = 16, 4, 128, 64
+            num_pages = s // ps
+            q = ctx.zeros((s, h_q, d), dtype="bfloat16")
+            kc = ctx.zeros((num_pages, ps, h_kv, d), dtype="bfloat16")
+            vc = ctx.zeros((num_pages, ps, h_kv, d), dtype="bfloat16")
+            out = ctx.empty((s, h_q, d), dtype="bfloat16")
+            w = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+            t0 = time.perf_counter()
+            info = w.plan([0, s], [0, num_pages], list(range(num_pages)), [ps], h_q, h_kv, d, ps, causal=True)
+            plan_ms = (time.perf_counter() - t0) * 1e3
+            w.run(q, (kc, vc), out=out)
+            ctx.synchronize()
+            iters = 6 if s <= 8192 else 4
+            t1 = time.perf_counter()
+            for _ in range(iters):
+                w.run(q, (kc, vc), out=out)
+            ctx.synchronize()
+            e2e_ms = (time.perf_counter() - t1) * 1e3 / iters
+            flops = 2.0 * h_q * s * s * d  # causal 4*H*S^2*D / 2
+            tflops = flops / (e2e_ms * 1e-3) / 1e12
+            print(
+                f"  Prefill S={s:5d} paged (G=4,D=128)  | tile=({info.tile_q:3d},{info.tile_k:3d}) | "
+                f"segs={info.num_segments} | SRAM={info.max_sram_bytes/(1024**2):5.2f}M | "
+                f"plan={plan_ms:5.2f}ms | layer_e2e={e2e_ms:6.2f}ms ({tflops:4.1f}T)"
+            )
+
+
+if __name__ == "__main__":
+    run_mod2_benchmark()

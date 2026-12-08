@@ -1,0 +1,79 @@
+cmake_minimum_required(VERSION 3.20)
+project(FlashInferGaudi VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(FLASHINFER_GAUDI_BUILD_DEVICE
+       "Link against libgaudirt_ops.so + libgaudirt.so for Gaudi2 execution" ON)
+
+set(GAUDIRT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../GaudiRT" CACHE PATH
+    "Path to GaudiRT v2.0 source tree (public headers only)")
+set(GAUDIRT_BUILD_DIR "${GAUDIRT_SOURCE_DIR}/build" CACHE PATH
+    "Path to built GaudiRT v2.0 directory containing libgaudirt.so & libgaudirt_ops.so")
+
+enable_testing()
+
+# Guard 1: Pure C11 ABI header must never leak C++, Python, Torch, or vendor headers,
+# and must parse cleanly under a strict C11 compiler.
+add_test(
+  NAME test_00_clean_capi_header
+  COMMAND sh -c "! grep -rnE 'scal\\.h|hlthunk|gaudi2_|synapse|hccl|torch|Python\\.h|pybind11|namespace ' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/flashinfer_gaudi_capi.h && cc -std=c11 -Wall -Wextra -Werror -x c -fsyntax-only ${CMAKE_CURRENT_SOURCE_DIR}/csrc/flashinfer_gaudi_capi.h"
+)
+
+if(FLASHINFER_GAUDI_BUILD_DEVICE)
+  find_library(GAUDIRT_CORE_LIB
+    NAMES gaudirt
+    PATHS "${GAUDIRT_BUILD_DIR}"
+    NO_DEFAULT_PATH
+    REQUIRED
+  )
+  find_library(GAUDIRT_OPS_LIB
+    NAMES gaudirt_ops
+    PATHS "${GAUDIRT_BUILD_DIR}"
+    NO_DEFAULT_PATH
+    REQUIRED
+  )
+
+  add_library(flashinfer_gaudi SHARED
+    csrc/flashinfer_gaudi_plan.cpp
+    csrc/flashinfer_gaudi_device.cpp
+  )
+  target_compile_definitions(flashinfer_gaudi PRIVATE FLASHINFER_GAUDI_WITH_DEVICE=1)
+  target_include_directories(flashinfer_gaudi PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
+    "${GAUDIRT_SOURCE_DIR}/include"
+  )
+  target_link_libraries(flashinfer_gaudi PRIVATE
+    "${GAUDIRT_OPS_LIB}"
+    "${GAUDIRT_CORE_LIB}"
+  )
+  set_target_properties(flashinfer_gaudi PROPERTIES
+    BUILD_RPATH "${GAUDIRT_BUILD_DIR}"
+    INSTALL_RPATH "${GAUDIRT_BUILD_DIR}"
+  )
+
+  # Guard 2: Strict L3 boundary check — zero Synapse/HCL/Torch/Python/SCAL/hl-thunk direct NEEDED.
+  add_test(
+    NAME test_00_ldd_layer_boundary
+    COMMAND sh "${GAUDIRT_SOURCE_DIR}/tests/check_elf_deps.sh"
+      $<TARGET_FILE:flashinfer_gaudi>
+      --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython"
+      --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython|libscal|libhl-thunk"
+      --require-needed "libgaudirt_ops\\.so"
+      --require-needed "libgaudirt\\.so"
+  )
+else()
+  # Pure-host build: zero Gaudi SDK / SCAL / hl-thunk required; tests the exact C++ planning code.
+  add_library(flashinfer_gaudi SHARED
+    csrc/flashinfer_gaudi_plan.cpp
+    "${GAUDIRT_SOURCE_DIR}/src/ops/attention_plan.cpp"
+  )
+  target_include_directories(flashinfer_gaudi PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
+    "${GAUDIRT_SOURCE_DIR}/include"
+  )
+endif()
+
+target_compile_options(flashinfer_gaudi PRIVATE -Wall -Wextra)

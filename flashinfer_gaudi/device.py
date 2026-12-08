@@ -1,0 +1,438 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Minimal single-card Gaudi2 context, RAII DeviceTensor, and BF16/host interop helpers."""
+
+from __future__ import annotations
+
+import array
+import ctypes
+from dataclasses import dataclass
+import math
+import struct
+from typing import Any, Iterable, Optional, Sequence, Tuple
+
+from ._capi import check_status, get_lib, has_device_support
+
+_DTYPE_ITEMSIZE = {
+    "bfloat16": 2,
+    "int32": 4,
+    "float32": 4,
+    "uint8": 1,
+}
+
+_DTYPE_ALIASES = {
+    "bfloat16": "bfloat16",
+    "bf16": "bfloat16",
+    "torch.bfloat16": "bfloat16",
+    "int32": "int32",
+    "i32": "int32",
+    "torch.int32": "int32",
+    "float32": "float32",
+    "f32": "float32",
+    "torch.float32": "float32",
+    "uint8": "uint8",
+    "u8": "uint8",
+    "torch.uint8": "uint8",
+}
+
+
+def normalize_dtype(dtype: Any) -> str:
+    key = str(dtype).lower()
+    if key in _DTYPE_ALIASES:
+        return _DTYPE_ALIASES[key]
+    raise ValueError(f"Unsupported dtype: {dtype!r} (expected bfloat16, int32, float32, or uint8)")
+
+
+def dtype_itemsize(dtype: str) -> int:
+    return _DTYPE_ITEMSIZE[normalize_dtype(dtype)]
+
+
+def _shape_numel(shape: Sequence[int]) -> int:
+    if not shape:
+        return 1
+    total = 1
+    for d in shape:
+        if isinstance(d, bool) or not isinstance(d, int) or d < 0:
+            raise ValueError(f"Invalid tensor dimension: {d!r}")
+        total *= d
+    return total
+
+
+def float32_to_bf16_u16_bytes(values: Any) -> bytes:
+    """IEEE-754 round-to-nearest-even FP32 -> BF16 uint16 little-endian bytes."""
+    if hasattr(values, "detach") and hasattr(values, "cpu"):
+        t = values.detach().cpu().contiguous()
+        if str(t.dtype) == "torch.bfloat16":
+            import torch  # type: ignore
+
+            return t.view(torch.uint16).numpy().tobytes()
+        values = t.float().numpy()
+
+    try:
+        import numpy as np  # type: ignore
+
+        arr = np.ascontiguousarray(values, dtype=np.float32)
+        u32 = arr.view(np.uint32)
+        nan_mask = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+        safe_u32 = np.where(nan_mask, np.uint32(0), u32)
+        lsb = (safe_u32 >> np.uint32(16)) & np.uint32(1)
+        rounded = (safe_u32 + np.uint32(0x7FFF) + lsb) >> np.uint32(16)
+        bf16 = np.where(nan_mask, np.uint32(0x7FC0), rounded).astype(np.uint16)
+        return bf16.tobytes()
+    except ImportError:
+        pass
+
+    flat = _flatten_floats(values)
+    out = array.array("H")
+    for f in flat:
+        u = struct.unpack("<I", struct.pack("<f", float(f)))[0]
+        if (u & 0x7FFFFFFF) > 0x7F800000:
+            out.append(0x7FC0)
+        else:
+            out.append(((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF)
+    return out.tobytes()
+
+
+def bf16_u16_bytes_to_float32_list(raw: bytes) -> list[float]:
+    u16 = array.array("H")
+    u16.frombytes(raw)
+    return [struct.unpack("<f", struct.pack("<I", (v << 16)))[0] for v in u16]
+
+
+def bf16_u16_bytes_to_numpy_f32(raw: bytes, shape: Tuple[int, ...]) -> Any:
+    import numpy as np  # type: ignore
+
+    u16 = np.frombuffer(raw, dtype=np.uint16)
+    u32 = u16.astype(np.uint32) << np.uint32(16)
+    return u32.view(np.float32).reshape(shape).copy()
+
+
+def _flatten_floats(obj: Any) -> list[float]:
+    if isinstance(obj, (int, float)):
+        return [float(obj)]
+    out: list[float] = []
+    for item in obj:
+        if isinstance(item, (list, tuple)):
+            out.extend(_flatten_floats(item))
+        else:
+            out.append(float(item))
+    return out
+
+
+def to_int32_array(seq: Any, name: str) -> Tuple[ctypes.Array, int]:
+    """Convert host 1D integer sequence / numpy array / torch tensor into contiguous c_int32 array."""
+    if hasattr(seq, "detach") and hasattr(seq, "cpu"):
+        t = seq.detach().cpu().contiguous()
+        if t.is_floating_point() or str(t.dtype) == "torch.bool":
+            raise ValueError(f"{name}: expected integer tensor, got {t.dtype}")
+        if t.ndim != 1:
+            raise ValueError(f"{name}: expected 1D tensor, got shape {tuple(t.shape)}")
+        vals = t.tolist()
+    elif hasattr(seq, "dtype") and hasattr(seq, "ndim"):
+        import numpy as np  # type: ignore
+
+        arr = np.asarray(seq)
+        if arr.ndim != 1:
+            raise ValueError(f"{name}: expected 1D array, got shape {arr.shape}")
+        if not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"{name}: expected integer dtype, got {arr.dtype}")
+        if arr.size > 0 and (int(arr.min()) < -(1 << 31) or int(arr.max()) > (1 << 31) - 1):
+            raise ValueError(f"{name}: value out of int32 range")
+        c_arr = np.ascontiguousarray(arr, dtype=np.int32)
+        n = int(c_arr.size)
+        buf = (ctypes.c_int32 * n)()
+        if n > 0:
+            ctypes.memmove(buf, c_arr.ctypes.data, n * 4)
+        return buf, n
+    else:
+        if isinstance(seq, (str, bytes)):
+            raise ValueError(f"{name}: expected 1D integer sequence")
+        vals = list(seq)
+
+    n = len(vals)
+    buf = (ctypes.c_int32 * n)()
+    for i, v in enumerate(vals):
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"{name}[{i}]: expected int, got {type(v).__name__}")
+        if v < -(1 << 31) or v > (1 << 31) - 1:
+            raise ValueError(f"{name}[{i}]={v} out of int32 range")
+        buf[i] = v
+    return buf, n
+
+
+@dataclass(frozen=True)
+class DeviceBufferView:
+    data_ptr: int
+    shape: Tuple[int, ...]
+    dtype: str
+    nbytes: int
+    ctx: Optional["GaudiContext"]
+
+
+def extract_device_view(obj: Any, name: str) -> DeviceBufferView:
+    """Accept DeviceTensor or any contiguous device object exposing data_ptr/shape/dtype."""
+    if isinstance(obj, DeviceTensor):
+        return DeviceBufferView(
+            data_ptr=obj.data_ptr(),
+            shape=obj.shape,
+            dtype=obj.dtype,
+            nbytes=obj.nbytes,
+            ctx=obj.ctx,
+        )
+    if not (hasattr(obj, "data_ptr") and hasattr(obj, "shape") and hasattr(obj, "dtype")):
+        raise TypeError(
+            f"{name}: expected DeviceTensor or device tensor with .data_ptr()/.shape/.dtype"
+        )
+    if hasattr(obj, "is_contiguous") and not obj.is_contiguous():
+        raise ValueError(f"{name}: device tensor must be contiguous")
+    shape = tuple(int(d) for d in obj.shape)
+    dtype = normalize_dtype(obj.dtype)
+    ptr = int(obj.data_ptr())
+    nbytes = _shape_numel(shape) * dtype_itemsize(dtype)
+    if nbytes > 0 and ptr == 0:
+        raise ValueError(f"{name}: null device pointer")
+    ctx = getattr(obj, "ctx", None)
+    return DeviceBufferView(data_ptr=ptr, shape=shape, dtype=dtype, nbytes=nbytes, ctx=ctx)
+
+
+class GaudiContext:
+    """Single-card Gaudi2 L3 execution context owning Device, Compute Stream, KernelCache, and SramArena."""
+
+    def __init__(
+        self,
+        module_id: int = 2,
+        *,
+        aot_dir: str = "",
+        include_dir: str = "",
+        cache_dir: str = "",
+    ) -> None:
+        if not has_device_support():
+            raise RuntimeError(
+                "libflashinfer_gaudi.so was built with FLASHINFER_GAUDI_BUILD_DEVICE=OFF"
+            )
+        lib = get_lib()
+        out = ctypes.c_void_p()
+        rc = lib.fig_context_create(
+            ctypes.c_uint32(module_id),
+            aot_dir.encode("utf-8") if aot_dir else b"",
+            include_dir.encode("utf-8") if include_dir else b"",
+            cache_dir.encode("utf-8") if cache_dir else b"",
+            ctypes.byref(out),
+        )
+        check_status(rc)
+        self._handle: Optional[ctypes.c_void_p] = out
+        self.module_id = int(module_id)
+
+    @property
+    def handle(self) -> ctypes.c_void_p:
+        if self._handle is None:
+            raise RuntimeError("GaudiContext is closed")
+        return self._handle
+
+    @property
+    def sram_capacity(self) -> int:
+        return int(get_lib().fig_context_sram_capacity(self.handle))
+
+    def synchronize(self) -> None:
+        check_status(get_lib().fig_context_sync(self.handle))
+
+    def close(self) -> None:
+        if self._handle is not None:
+            get_lib().fig_context_destroy(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "GaudiContext":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def empty(self, shape: Sequence[int], dtype: Any = "bfloat16") -> "DeviceTensor":
+        dt = normalize_dtype(dtype)
+        shp = tuple(int(d) for d in shape)
+        nbytes = _shape_numel(shp) * dtype_itemsize(dt)
+        if nbytes == 0:
+            raise ValueError("GaudiContext.empty: zero-byte allocation is not supported")
+        out = ctypes.c_void_p()
+        check_status(get_lib().fig_buffer_alloc(self.handle, ctypes.c_size_t(nbytes), ctypes.byref(out)))
+        return DeviceTensor(self, out, shp, dt)
+
+    def zeros(self, shape: Sequence[int], dtype: Any = "bfloat16") -> "DeviceTensor":
+        t = self.empty(shape, dtype=dtype)
+        t.fill_u32(0)
+        return t
+
+    def from_host_bytes(self, data: bytes, shape: Sequence[int], dtype: Any) -> "DeviceTensor":
+        t = self.empty(shape, dtype=dtype)
+        t.copy_from_bytes(data)
+        return t
+
+    def from_float32(self, values: Any, shape: Optional[Sequence[int]] = None, dtype: Any = "bfloat16") -> "DeviceTensor":
+        dt = normalize_dtype(dtype)
+        if shape is None:
+            if hasattr(values, "shape"):
+                shape = tuple(int(d) for d in values.shape)
+            else:
+                raise ValueError("shape is required when input has no .shape attribute")
+        if dt == "bfloat16":
+            raw = float32_to_bf16_u16_bytes(values)
+        elif dt == "float32":
+            try:
+                import numpy as np  # type: ignore
+
+                raw = np.ascontiguousarray(values, dtype=np.float32).tobytes()
+            except ImportError:
+                raw = array.array("f", _flatten_floats(values)).tobytes()
+        else:
+            raise ValueError(f"from_float32 only supports bfloat16 or float32, got {dt}")
+        return self.from_host_bytes(raw, shape, dt)
+
+    def from_int32(self, values: Any, shape: Optional[Sequence[int]] = None) -> "DeviceTensor":
+        c_arr, n = to_int32_array(values, "values")
+        shp = tuple(int(d) for d in shape) if shape is not None else (n,)
+        return self.from_host_bytes(bytes(c_arr), shp, "int32")
+
+
+class DeviceTensor:
+    """RAII Gaudi2 HBM tensor with FlashInfer-compatible .data_ptr()/.shape/.dtype surface."""
+
+    def __init__(
+        self,
+        ctx: GaudiContext,
+        buf_handle: ctypes.c_void_p,
+        shape: Tuple[int, ...],
+        dtype: str,
+        *,
+        _owner: Optional["DeviceTensor"] = None,
+    ) -> None:
+        self._ctx = ctx
+        self._buf: Optional[ctypes.c_void_p] = buf_handle
+        self._owner = _owner
+        self._shape = tuple(int(d) for d in shape)
+        self._dtype = normalize_dtype(dtype)
+        self._nbytes = _shape_numel(self._shape) * dtype_itemsize(self._dtype)
+        lib = get_lib()
+        self._addr = int(lib.fig_buffer_addr(buf_handle))
+        self._alloc_size = int(lib.fig_buffer_size(buf_handle))
+        if self._nbytes > self._alloc_size:
+            raise ValueError(
+                f"DeviceTensor view ({self._nbytes} bytes) exceeds allocation ({self._alloc_size} bytes)"
+            )
+
+    @property
+    def ctx(self) -> GaudiContext:
+        return self._ctx
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        return self._shape
+
+    @property
+    def dtype(self) -> str:
+        return self._dtype
+
+    @property
+    def nbytes(self) -> int:
+        return self._nbytes
+
+    def numel(self) -> int:
+        return _shape_numel(self._shape)
+
+    def is_contiguous(self) -> bool:
+        return True
+
+    def data_ptr(self) -> int:
+        if self._buf is None:
+            raise RuntimeError("DeviceTensor has been freed")
+        return self._addr
+
+    def view(self, *shape: int) -> "DeviceTensor":
+        if self._buf is None:
+            raise RuntimeError("DeviceTensor has been freed")
+        shp = tuple(int(d) for d in shape)
+        if _shape_numel(shp) != self.numel():
+            raise ValueError(f"Cannot view shape {self._shape} as {shp}")
+        root = self._owner if self._owner is not None else self
+        return DeviceTensor(self._ctx, self._buf, shp, self._dtype, _owner=root)
+
+    def fill_u32(self, value: int) -> None:
+        if self._nbytes % 4 != 0:
+            raise ValueError(f"fill_u32 requires 4-byte aligned size, got {self._nbytes}")
+        check_status(
+            get_lib().fig_memset_u32(
+                self._ctx.handle,
+                ctypes.c_uint64(self.data_ptr()),
+                ctypes.c_uint32(value),
+                ctypes.c_size_t(self._nbytes),
+            )
+        )
+
+    def copy_from_bytes(self, data: bytes) -> None:
+        if len(data) != self._nbytes:
+            raise ValueError(f"copy_from_bytes: expected {self._nbytes} bytes, got {len(data)}")
+        buf = ctypes.create_string_buffer(data, self._nbytes)
+        check_status(
+            get_lib().fig_copy_h2d(
+                self._ctx.handle,
+                ctypes.c_uint64(self.data_ptr()),
+                ctypes.cast(buf, ctypes.c_void_p),
+                ctypes.c_size_t(self._nbytes),
+            )
+        )
+
+    def to_bytes(self) -> bytes:
+        buf = ctypes.create_string_buffer(self._nbytes)
+        check_status(
+            get_lib().fig_copy_d2h(
+                self._ctx.handle,
+                ctypes.cast(buf, ctypes.c_void_p),
+                ctypes.c_uint64(self.data_ptr()),
+                ctypes.c_size_t(self._nbytes),
+            )
+        )
+        return buf.raw
+
+    def to_numpy_u16(self) -> Any:
+        import numpy as np  # type: ignore
+
+        if self._dtype != "bfloat16":
+            raise ValueError(f"to_numpy_u16 requires bfloat16 tensor, got {self._dtype}")
+        return np.frombuffer(self.to_bytes(), dtype=np.uint16).reshape(self._shape).copy()
+
+    def to_numpy_f32(self) -> Any:
+        raw = self.to_bytes()
+        if self._dtype == "bfloat16":
+            return bf16_u16_bytes_to_numpy_f32(raw, self._shape)
+        import numpy as np  # type: ignore
+
+        if self._dtype == "float32":
+            return np.frombuffer(raw, dtype=np.float32).reshape(self._shape).copy()
+        raise ValueError(f"to_numpy_f32 not supported for dtype {self._dtype}")
+
+    def to_float32_list(self) -> list[float]:
+        raw = self.to_bytes()
+        if self._dtype == "bfloat16":
+            return bf16_u16_bytes_to_float32_list(raw)
+        if self._dtype == "float32":
+            a = array.array("f")
+            a.frombytes(raw)
+            return list(a)
+        raise ValueError(f"to_float32_list not supported for dtype {self._dtype}")
+
+    def free(self) -> None:
+        if self._buf is not None:
+            if self._owner is None:
+                get_lib().fig_buffer_free(self._buf)
+            self._buf = None
+            self._addr = 0
+
+    def __del__(self) -> None:
+        try:
+            self.free()
+        except Exception:
+            pass

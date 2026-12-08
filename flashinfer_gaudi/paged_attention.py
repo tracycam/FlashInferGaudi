@@ -1,0 +1,715 @@
+# SPDX-License-Identifier: Apache-2.0
+"""FlashInfer-compatible Paged Attention plan()/run() wrappers over bare-metal GaudiRT v2.0."""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence, Tuple
+
+from ._capi import (
+    FIG_KV_HND,
+    FIG_KV_NHD,
+    FigPlanRequest,
+    FigPlanSummary,
+    check_status,
+    get_lib,
+)
+from .device import (
+    DeviceBufferView,
+    DeviceTensor,
+    GaudiContext,
+    extract_device_view,
+    normalize_dtype,
+    to_int32_array,
+)
+
+
+def _parse_kv_layout(kv_layout: str) -> int:
+    key = kv_layout.upper()
+    if key == "NHD":
+        return FIG_KV_NHD
+    if key == "HND":
+        return FIG_KV_HND
+    raise ValueError(f"Unsupported kv_layout={kv_layout!r} (expected 'NHD' or 'HND')")
+
+
+@dataclass(frozen=True)
+class PlanInfo:
+    num_requests: int
+    total_q_tokens: int
+    num_qo_heads: int
+    num_kv_heads: int
+    head_dim: int
+    page_size: int
+    required_num_pages: int
+    kv_layout: str
+    tile_q: int
+    tile_k: int
+    max_sram_bytes: int
+    gather_index_count: int
+    gather_index_bytes: int
+    num_segments: int
+    total_mme_ops: int
+    total_tpc_ops: int
+    total_virtual_sob_waits: int
+
+    @classmethod
+    def _from_c(cls, s: FigPlanSummary) -> "PlanInfo":
+        return cls(
+            num_requests=int(s.num_requests),
+            total_q_tokens=int(s.total_q_tokens),
+            num_qo_heads=int(s.num_qo_heads),
+            num_kv_heads=int(s.num_kv_heads),
+            head_dim=int(s.head_dim),
+            page_size=int(s.page_size),
+            required_num_pages=int(s.required_num_pages),
+            kv_layout="HND" if int(s.kv_layout) == FIG_KV_HND else "NHD",
+            tile_q=int(s.tile_q),
+            tile_k=int(s.tile_k),
+            max_sram_bytes=int(s.max_sram_bytes),
+            gather_index_count=int(s.gather_index_count),
+            gather_index_bytes=int(s.gather_index_bytes),
+            num_segments=int(s.num_segments),
+            total_mme_ops=int(s.total_mme_ops),
+            total_tpc_ops=int(s.total_tpc_ops),
+            total_virtual_sob_waits=int(s.total_virtual_sob_waits),
+        )
+
+
+def _make_c_request(
+    qo_indptr: Any,
+    paged_kv_indptr: Any,
+    paged_kv_indices: Any,
+    paged_kv_last_page_len: Any,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    kv_layout: str = "NHD",
+    causal: bool = True,
+    sm_scale: Optional[float] = None,
+    window_left: int = -1,
+    logits_soft_cap: float = 0.0,
+    q_data_type: Any = "bfloat16",
+    kv_data_type: Any = "bfloat16",
+    max_num_pages: Optional[int] = None,
+    tile_q: int = 0,
+    tile_k: int = 0,
+    sram_capacity_bytes: int = 0,
+) -> Tuple[FigPlanRequest, Tuple[Any, ...]]:
+    q_dt = normalize_dtype(q_data_type)
+    kv_dt = normalize_dtype(kv_data_type)
+    if q_dt != "bfloat16" or kv_dt != "bfloat16":
+        raise ValueError(
+            f"FlashInferGaudi currently supports bfloat16 Q/KV only (got q={q_dt}, kv={kv_dt})"
+        )
+    if max_num_pages is not None and int(max_num_pages) <= 0:
+        raise ValueError("max_num_pages must be > 0 when specified")
+
+    qo_arr, qo_len = to_int32_array(qo_indptr, "qo_indptr")
+    kvi_arr, kvi_len = to_int32_array(paged_kv_indptr, "paged_kv_indptr")
+    idx_arr, idx_len = to_int32_array(paged_kv_indices, "paged_kv_indices")
+    last_arr, last_len = to_int32_array(paged_kv_last_page_len, "paged_kv_last_page_len")
+
+    if qo_len < 2 or kvi_len != qo_len or last_len != qo_len - 1:
+        raise ValueError(
+            f"Inconsistent CSR lengths: len(qo_indptr)={qo_len}, "
+            f"len(paged_kv_indptr)={kvi_len}, len(paged_kv_last_page_len)={last_len}"
+        )
+
+    req = FigPlanRequest()
+    req.qo_indptr = qo_arr
+    req.paged_kv_indptr = kvi_arr
+    req.paged_kv_indices = idx_arr
+    req.paged_kv_last_page_len = last_arr
+    req.batch_size = qo_len - 1
+    req.paged_kv_indices_len = idx_len
+    req.num_qo_heads = int(num_qo_heads)
+    req.num_kv_heads = int(num_kv_heads)
+    req.head_dim = int(head_dim)
+    req.page_size = int(page_size)
+    req.kv_layout = _parse_kv_layout(kv_layout)
+    req.causal = 1 if causal else 0
+    req.window_left = int(window_left)
+    req.sm_scale = 0.0 if sm_scale is None else float(sm_scale)
+    req.logits_soft_cap = float(logits_soft_cap)
+    req.max_num_pages = 0 if max_num_pages is None else int(max_num_pages)
+    req.tile_q = int(tile_q)
+    req.tile_k = int(tile_k)
+    req.sram_capacity_bytes = int(sram_capacity_bytes)
+    # Keep backing ctypes arrays alive while C reads pointers.
+    return req, (qo_arr, kvi_arr, idx_arr, last_arr)
+
+
+def plan_batch_paged_host(
+    qo_indptr: Any,
+    paged_kv_indptr: Any,
+    paged_kv_indices: Any,
+    paged_kv_last_page_len: Any,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    kv_layout: str = "NHD",
+    causal: bool = True,
+    sm_scale: Optional[float] = None,
+    window_left: int = -1,
+    logits_soft_cap: float = 0.0,
+    q_data_type: Any = "bfloat16",
+    kv_data_type: Any = "bfloat16",
+    max_num_pages: Optional[int] = None,
+    tile_q: int = 0,
+    tile_k: int = 0,
+    sram_capacity_bytes: int = 0,
+) -> Tuple[PlanInfo, list[int], list[int]]:
+    """Pure-host FlashInfer paged-attention planner (zero Gaudi hardware required)."""
+    req, _keepalive = _make_c_request(
+        qo_indptr,
+        paged_kv_indptr,
+        paged_kv_indices,
+        paged_kv_last_page_len,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        kv_layout=kv_layout,
+        causal=causal,
+        sm_scale=sm_scale,
+        window_left=window_left,
+        logits_soft_cap=logits_soft_cap,
+        q_data_type=q_data_type,
+        kv_data_type=kv_data_type,
+        max_num_pages=max_num_pages,
+        tile_q=tile_q,
+        tile_k=tile_k,
+        sram_capacity_bytes=sram_capacity_bytes,
+    )
+    lib = get_lib()
+    plan_handle = ctypes.c_void_p()
+    summary = FigPlanSummary()
+    check_status(
+        lib.fig_host_plan_create(ctypes.byref(req), ctypes.byref(plan_handle), ctypes.byref(summary))
+    )
+    try:
+        info = PlanInfo._from_c(summary)
+        g_buf = (ctypes.c_int32 * info.gather_index_count)()
+        check_status(
+            lib.fig_host_plan_copy_gather_indices(plan_handle, g_buf, info.gather_index_count)
+        )
+        q_buf = (ctypes.c_uint32 * info.num_requests)()
+        check_status(lib.fig_host_plan_copy_q_offsets(plan_handle, q_buf, info.num_requests))
+        return info, list(g_buf), list(q_buf)
+    finally:
+        lib.fig_host_plan_destroy(plan_handle)
+
+
+def get_batch_indices_positions(
+    append_indptr: Any, seq_lens: Any, nnz: int
+) -> Tuple[list[int], list[int]]:
+    """FlashInfer-compatible mapping from append_indptr + post-append seq_lens to (batch_indices, positions)."""
+    indptr_arr, indptr_len = to_int32_array(append_indptr, "append_indptr")
+    lens_arr, batch_size = to_int32_array(seq_lens, "seq_lens")
+    if indptr_len != batch_size + 1 or batch_size == 0:
+        raise ValueError(
+            f"get_batch_indices_positions: len(append_indptr)={indptr_len} must equal len(seq_lens)+1"
+        )
+    if indptr_arr[0] != 0 or indptr_arr[batch_size] != int(nnz):
+        raise ValueError(
+            f"get_batch_indices_positions: append_indptr[0]={indptr_arr[0]}, "
+            f"append_indptr[-1]={indptr_arr[batch_size]} (expected 0 and nnz={nnz})"
+        )
+    batch_indices: list[int] = []
+    positions: list[int] = []
+    for b in range(batch_size):
+        start = int(indptr_arr[b])
+        end = int(indptr_arr[b + 1])
+        if end < start:
+            raise ValueError(f"get_batch_indices_positions: non-monotonic append_indptr at req={b}")
+        append_len = end - start
+        seq_len = int(lens_arr[b])
+        if seq_len < append_len:
+            raise ValueError(
+                f"get_batch_indices_positions: seq_len={seq_len} < append_len={append_len} at req={b}"
+            )
+        pos0 = seq_len - append_len
+        for k in range(append_len):
+            batch_indices.append(b)
+            positions.append(pos0 + k)
+    return batch_indices, positions
+
+
+def build_append_slots(
+    batch_indices: Any,
+    positions: Any,
+    kv_indptr: Any,
+    kv_indices: Any,
+    kv_last_page_len: Any,
+    page_size: int,
+    num_kv_heads: int,
+    max_num_pages: int,
+    kv_layout: str = "NHD",
+) -> list[int]:
+    """Pure-host slot calculation matching GaudiRT kv_store_inplace for both NHD and HND."""
+    bi_arr, nnz_b = to_int32_array(batch_indices, "batch_indices")
+    pos_arr, nnz_p = to_int32_array(positions, "positions")
+    if nnz_b != nnz_p:
+        raise ValueError(f"len(batch_indices)={nnz_b} != len(positions)={nnz_p}")
+    kvi_arr, kvi_len = to_int32_array(kv_indptr, "kv_indptr")
+    idx_arr, idx_len = to_int32_array(kv_indices, "kv_indices")
+    last_arr, batch_size = to_int32_array(kv_last_page_len, "kv_last_page_len")
+    if kvi_len != batch_size + 1 or batch_size == 0:
+        raise ValueError(
+            f"len(kv_indptr)={kvi_len} must equal len(kv_last_page_len)+1 ({batch_size + 1})"
+        )
+    out_arr = (ctypes.c_int32 * nnz_b)()
+    check_status(
+        get_lib().fig_build_append_slots(
+            batch_size,
+            nnz_b,
+            bi_arr,
+            pos_arr,
+            kvi_arr,
+            idx_arr,
+            idx_len,
+            last_arr,
+            int(page_size),
+            int(num_kv_heads),
+            int(max_num_pages),
+            _parse_kv_layout(kv_layout),
+            out_arr,
+        )
+    )
+    return list(out_arr)
+
+
+def _intervals_overlap(a_ptr: int, a_bytes: int, b_ptr: int, b_bytes: int) -> bool:
+    if a_bytes == 0 or b_bytes == 0:
+        return False
+    return a_ptr < b_ptr + b_bytes and b_ptr < a_ptr + a_bytes
+
+
+def _validate_paged_kv_pair(
+    paged_kv_cache: Any, kv_layout: str
+) -> Tuple[DeviceBufferView, DeviceBufferView, int, int, int, int]:
+    if not isinstance(paged_kv_cache, (tuple, list)) or len(paged_kv_cache) != 2:
+        raise TypeError("paged_kv_cache must be a 2-tuple (k_cache, v_cache)")
+    k_view = extract_device_view(paged_kv_cache[0], "k_cache")
+    v_view = extract_device_view(paged_kv_cache[1], "v_cache")
+    if k_view.dtype != "bfloat16" or v_view.dtype != "bfloat16":
+        raise ValueError(
+            f"paged_kv_cache must be bfloat16 (got k={k_view.dtype}, v={v_view.dtype})"
+        )
+    if k_view.shape != v_view.shape or len(k_view.shape) != 4:
+        raise ValueError(
+            f"k_cache and v_cache must share identical 4D shape, got k={k_view.shape}, v={v_view.shape}"
+        )
+    if kv_layout == "NHD":
+        num_pages, page_size, num_kv_heads, head_dim = k_view.shape
+    else:
+        num_pages, num_kv_heads, page_size, head_dim = k_view.shape
+    return k_view, v_view, num_pages, page_size, num_kv_heads, head_dim
+
+
+def append_paged_kv_cache(
+    append_key: Any,
+    append_value: Any,
+    batch_indices: Any,
+    positions: Any,
+    paged_kv_cache: Tuple[Any, Any],
+    kv_indices: Any,
+    kv_indptr: Any,
+    kv_last_page_len: Any,
+    kv_layout: str = "NHD",
+    *,
+    ctx: Optional[GaudiContext] = None,
+) -> None:
+    """FlashInfer-compatible asynchronous paged KV-cache append (supports NHD and HND)."""
+    layout = "HND" if _parse_kv_layout(kv_layout) == FIG_KV_HND else "NHD"
+    k_in = extract_device_view(append_key, "append_key")
+    v_in = extract_device_view(append_value, "append_value")
+    k_cache, v_cache, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
+        paged_kv_cache, layout
+    )
+    if k_in.dtype != "bfloat16" or v_in.dtype != "bfloat16":
+        raise ValueError("append_key and append_value must be bfloat16")
+    if k_in.shape != v_in.shape or len(k_in.shape) != 3:
+        raise ValueError(f"append_key/value must have shape [nnz, H_kv, D], got {k_in.shape}, {v_in.shape}")
+    nnz, in_kv_heads, in_hd = k_in.shape
+    if in_kv_heads != num_kv_heads or in_hd != head_dim:
+        raise ValueError(
+            f"append_key/value heads/dim {(in_kv_heads, in_hd)} != paged_kv_cache {(num_kv_heads, head_dim)}"
+        )
+    if _intervals_overlap(k_cache.data_ptr, k_cache.nbytes, v_cache.data_ptr, v_cache.nbytes):
+        raise ValueError("append_paged_kv_cache: k_cache and v_cache must not overlap")
+    for dst_name, dst in (("k_cache", k_cache), ("v_cache", v_cache)):
+        for src_name, src in (("append_key", k_in), ("append_value", v_in)):
+            if _intervals_overlap(dst.data_ptr, dst.nbytes, src.data_ptr, src.nbytes):
+                raise ValueError(f"append_paged_kv_cache: {dst_name} must not overlap {src_name}")
+
+    eff_ctx = ctx or k_in.ctx or k_cache.ctx
+    if eff_ctx is None:
+        raise ValueError("append_paged_kv_cache: pass ctx=GaudiContext when using external tensor views")
+
+    slots = build_append_slots(
+        batch_indices,
+        positions,
+        kv_indptr,
+        kv_indices,
+        kv_last_page_len,
+        page_size=page_size,
+        num_kv_heads=num_kv_heads,
+        max_num_pages=num_pages,
+        kv_layout=layout,
+    )
+    if len(slots) != nnz:
+        raise ValueError(f"len(batch_indices)={len(slots)} != append_key.shape[0]={nnz}")
+    slots_c = (ctypes.c_int32 * nnz)(*slots)
+    check_status(
+        get_lib().fig_append_paged_kv_host_slots(
+            eff_ctx.handle,
+            k_in.data_ptr,
+            v_in.data_ptr,
+            slots_c,
+            nnz,
+            k_cache.data_ptr,
+            v_cache.data_ptr,
+            num_kv_heads,
+            head_dim,
+            num_pages,
+            page_size,
+            _parse_kv_layout(layout),
+        )
+    )
+
+
+def append_paged_kv_cache_with_slots(
+    append_key: Any,
+    append_value: Any,
+    dev_slots: Any,
+    paged_kv_cache: Tuple[Any, Any],
+    kv_layout: str = "NHD",
+    *,
+    ctx: Optional[GaudiContext] = None,
+) -> None:
+    """Zero-H2D paged KV-cache append reusing a pre-uploaded [nnz] INT32 device slot buffer across layers."""
+    layout = "HND" if _parse_kv_layout(kv_layout) == FIG_KV_HND else "NHD"
+    k_in = extract_device_view(append_key, "append_key")
+    v_in = extract_device_view(append_value, "append_value")
+    s_in = extract_device_view(dev_slots, "dev_slots")
+    k_cache, v_cache, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
+        paged_kv_cache, layout
+    )
+    if k_in.dtype != "bfloat16" or v_in.dtype != "bfloat16" or s_in.dtype != "int32":
+        raise ValueError("append_key/value must be bfloat16 and dev_slots must be int32")
+    if k_in.shape != v_in.shape or len(k_in.shape) != 3:
+        raise ValueError("append_key/value must have shape [nnz, H_kv, D]")
+    nnz, in_kv_heads, in_hd = k_in.shape
+    if s_in.shape != (nnz,) or in_kv_heads != num_kv_heads or in_hd != head_dim:
+        raise ValueError("Shape mismatch between append_key/value, dev_slots, and paged_kv_cache")
+    if _intervals_overlap(k_cache.data_ptr, k_cache.nbytes, v_cache.data_ptr, v_cache.nbytes):
+        raise ValueError("append_paged_kv_cache_with_slots: k_cache and v_cache must not overlap")
+    for dst_name, dst in (("k_cache", k_cache), ("v_cache", v_cache)):
+        for src_name, src in (("append_key", k_in), ("append_value", v_in), ("dev_slots", s_in)):
+            if _intervals_overlap(dst.data_ptr, dst.nbytes, src.data_ptr, src.nbytes):
+                raise ValueError(
+                    f"append_paged_kv_cache_with_slots: {dst_name} must not overlap {src_name}"
+                )
+
+    eff_ctx = ctx or k_in.ctx or k_cache.ctx or s_in.ctx
+    if eff_ctx is None:
+        raise ValueError("append_paged_kv_cache_with_slots: pass ctx=GaudiContext")
+
+    check_status(
+        get_lib().fig_append_paged_kv_dev_slots(
+            eff_ctx.handle,
+            k_in.data_ptr,
+            v_in.data_ptr,
+            s_in.data_ptr,
+            nnz,
+            k_cache.data_ptr,
+            v_cache.data_ptr,
+            num_kv_heads,
+            head_dim,
+            num_pages,
+            page_size,
+            _parse_kv_layout(layout),
+        )
+    )
+
+
+class _BasePagedKVCacheWrapper:
+    def __init__(
+        self,
+        float_workspace_buffer: Any,
+        kv_layout: str = "NHD",
+        *,
+        ctx: Optional[GaudiContext] = None,
+    ) -> None:
+        self._kv_layout = "HND" if _parse_kv_layout(kv_layout) == FIG_KV_HND else "NHD"
+        self._workspace_obj = float_workspace_buffer
+        self._workspace = extract_device_view(float_workspace_buffer, "float_workspace_buffer")
+        if self._workspace.nbytes == 0:
+            raise ValueError("float_workspace_buffer must be non-empty")
+        eff_ctx = ctx or self._workspace.ctx
+        if eff_ctx is None:
+            raise ValueError(
+                "Wrapper requires ctx=GaudiContext when float_workspace_buffer is an external tensor view"
+            )
+        self._ctx: GaudiContext = eff_ctx
+        self._plan: Optional[ctypes.c_void_p] = None
+        self._info: Optional[PlanInfo] = None
+
+    @property
+    def kv_layout(self) -> str:
+        return self._kv_layout
+
+    @property
+    def plan_info(self) -> Optional[PlanInfo]:
+        return self._info
+
+    def _plan_impl(
+        self,
+        qo_indptr: Any,
+        paged_kv_indptr: Any,
+        paged_kv_indices: Any,
+        paged_kv_last_page_len: Any,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        page_size: int,
+        *,
+        causal: bool,
+        sm_scale: Optional[float],
+        window_left: int,
+        logits_soft_cap: float,
+        q_data_type: Any,
+        kv_data_type: Any,
+        max_num_pages: Optional[int],
+        tile_q: int,
+        tile_k: int,
+    ) -> PlanInfo:
+        req, _keepalive = _make_c_request(
+            qo_indptr,
+            paged_kv_indptr,
+            paged_kv_indices,
+            paged_kv_last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            kv_layout=self._kv_layout,
+            causal=causal,
+            sm_scale=sm_scale,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
+            max_num_pages=max_num_pages,
+            tile_q=tile_q,
+            tile_k=tile_k,
+        )
+        lib = get_lib()
+        # Race-free workspace reuse across steps: wait for any in-flight run() of the
+        # previous plan before uploading new flat_gather_indices into float_workspace_buffer.
+        if self._plan is not None:
+            check_status(lib.fig_compiled_plan_wait(self._plan))
+
+        new_plan = ctypes.c_void_p()
+        summary = FigPlanSummary()
+        check_status(
+            lib.fig_compiled_plan_create(
+                self._ctx.handle,
+                ctypes.byref(req),
+                ctypes.c_uint64(self._workspace.data_ptr),
+                ctypes.c_size_t(self._workspace.nbytes),
+                ctypes.byref(new_plan),
+                ctypes.byref(summary),
+            )
+        )
+        if self._plan is not None:
+            lib.fig_compiled_plan_destroy(self._plan)
+        self._plan = new_plan
+        self._info = PlanInfo._from_c(summary)
+        return self._info
+
+    def run(
+        self,
+        q: Any,
+        paged_kv_cache: Tuple[Any, Any],
+        *,
+        out: Optional[Any] = None,
+    ) -> Any:
+        if self._plan is None or self._info is None:
+            raise RuntimeError("Wrapper.plan() must be called before run()")
+        info = self._info
+        q_view = extract_device_view(q, "q")
+        if q_view.dtype != "bfloat16":
+            raise ValueError(f"q must be bfloat16, got {q_view.dtype}")
+        expected_q = (info.total_q_tokens, info.num_qo_heads, info.head_dim)
+        if q_view.shape != expected_q:
+            raise ValueError(f"q shape {q_view.shape} != planned {expected_q}")
+
+        k_view, v_view, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
+            paged_kv_cache, self._kv_layout
+        )
+        if page_size != info.page_size or num_kv_heads != info.num_kv_heads or head_dim != info.head_dim:
+            raise ValueError(
+                f"paged_kv_cache (page_size={page_size}, H_kv={num_kv_heads}, D={head_dim}) "
+                f"!= planned (page_size={info.page_size}, H_kv={info.num_kv_heads}, D={info.head_dim})"
+            )
+        if num_pages < info.required_num_pages:
+            raise ValueError(
+                f"paged_kv_cache has {num_pages} pages, but planned indices require >= {info.required_num_pages}"
+            )
+
+        if out is None:
+            out_obj: Any = self._ctx.empty(expected_q, dtype="bfloat16")
+            out_view = extract_device_view(out_obj, "out")
+        else:
+            out_obj = out
+            out_view = extract_device_view(out_obj, "out")
+            if out_view.dtype != "bfloat16" or out_view.shape != expected_q:
+                raise ValueError(
+                    f"out must be bfloat16 {expected_q}, got {out_view.dtype} {out_view.shape}"
+                )
+
+        # Cross-segment safety: reject output aliasing q, k_cache, v_cache, or workspace
+        # (protects both single-segment and multi-segment CompiledAttention uniformly).
+        for src_name, src_ptr, src_bytes in (
+            ("q", q_view.data_ptr, q_view.nbytes),
+            ("k_cache", k_view.data_ptr, k_view.nbytes),
+            ("v_cache", v_view.data_ptr, v_view.nbytes),
+            ("float_workspace_buffer", self._workspace.data_ptr, self._workspace.nbytes),
+        ):
+            if _intervals_overlap(out_view.data_ptr, out_view.nbytes, src_ptr, src_bytes):
+                raise ValueError(f"run(): out buffer must not overlap {src_name}")
+
+        check_status(
+            get_lib().fig_compiled_plan_run(
+                self._plan,
+                ctypes.c_uint64(q_view.data_ptr),
+                ctypes.c_uint64(k_view.data_ptr),
+                ctypes.c_uint64(v_view.data_ptr),
+                ctypes.c_uint64(out_view.data_ptr),
+            )
+        )
+        return out_obj
+
+    def end_forward(self) -> None:
+        if self._plan is not None:
+            lib = get_lib()
+            check_status(lib.fig_compiled_plan_wait(self._plan))
+            lib.fig_compiled_plan_destroy(self._plan)
+            self._plan = None
+            self._info = None
+
+    close = end_forward
+
+    def __del__(self) -> None:
+        try:
+            if self._plan is not None:
+                get_lib().fig_compiled_plan_destroy(self._plan)
+                self._plan = None
+        except Exception:
+            pass
+
+
+class BatchPrefillWithPagedKVCacheWrapper(_BasePagedKVCacheWrapper):
+    """FlashInfer-compatible ragged prefill/extend wrapper over GaudiRT 48 MiB SRAM Paged Attention."""
+
+    def plan(
+        self,
+        qo_indptr: Any,
+        paged_kv_indptr: Any,
+        paged_kv_indices: Any,
+        paged_kv_last_page_len: Any,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim_qk: int,
+        page_size: int,
+        *,
+        causal: bool = True,
+        sm_scale: Optional[float] = None,
+        window_left: int = -1,
+        logits_soft_cap: float = 0.0,
+        q_data_type: Any = "bfloat16",
+        kv_data_type: Any = "bfloat16",
+        max_num_pages: Optional[int] = None,
+        tile_q: int = 0,
+        tile_k: int = 0,
+    ) -> PlanInfo:
+        return self._plan_impl(
+            qo_indptr,
+            paged_kv_indptr,
+            paged_kv_indices,
+            paged_kv_last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim_qk,
+            page_size,
+            causal=causal,
+            sm_scale=sm_scale,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
+            max_num_pages=max_num_pages,
+            tile_q=tile_q,
+            tile_k=tile_k,
+        )
+
+    begin_forward = plan
+    forward = _BasePagedKVCacheWrapper.run
+
+
+class BatchDecodeWithPagedKVCacheWrapper(_BasePagedKVCacheWrapper):
+    """FlashInfer-compatible decode wrapper (q_len=1 per request) over GaudiRT 48 MiB SRAM Paged Attention."""
+
+    def plan(
+        self,
+        indptr: Any,
+        indices: Any,
+        last_page_len: Any,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        page_size: int,
+        *,
+        sm_scale: Optional[float] = None,
+        window_left: int = -1,
+        logits_soft_cap: float = 0.0,
+        q_data_type: Any = "bfloat16",
+        kv_data_type: Any = "bfloat16",
+        max_num_pages: Optional[int] = None,
+        tile_k: int = 0,
+    ) -> PlanInfo:
+        _, kvi_len = to_int32_array(indptr, "indptr")
+        if kvi_len < 2:
+            raise ValueError(f"indptr must have length >= 2, got {kvi_len}")
+        batch_size = kvi_len - 1
+        qo_indptr = list(range(batch_size + 1))
+        return self._plan_impl(
+            qo_indptr,
+            indptr,
+            indices,
+            last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            causal=True,
+            sm_scale=sm_scale,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
+            max_num_pages=max_num_pages,
+            tile_q=1,
+            tile_k=tile_k,
+        )
+
+    begin_forward = plan
+    forward = _BasePagedKVCacheWrapper.run
