@@ -564,6 +564,34 @@ def _err_metrics(got: np.ndarray, ref: np.ndarray) -> Tuple[float, float]:
     return max_abs, l2_rel
 
 
+def _assert_pointwise_and_l2(
+    got: np.ndarray,
+    ref: np.ndarray,
+    *,
+    atol: float,
+    rtol: float,
+    max_l2_rel: float,
+    label: str,
+) -> Tuple[float, float]:
+    """Point-by-point FP64 gate (`|got - ref| <= atol + rtol * |ref|`) + full-tensor relative L2 gate."""
+    max_abs, l2_rel = _err_metrics(got, ref)
+    got64 = got.astype(np.float64)
+    ref64 = ref.astype(np.float64)
+    abs_err = np.abs(got64 - ref64)
+    tol = atol + rtol * np.abs(ref64)
+    margin = abs_err - tol
+    worst_flat = int(np.argmax(margin))
+    worst_idx = np.unravel_index(worst_flat, ref64.shape)
+    assert float(margin[worst_idx]) <= 0.0, (
+        f"{label}: pointwise FP64 tolerance exceeded at idx={worst_idx}: "
+        f"got={got64[worst_idx]:.6e}, ref={ref64[worst_idx]:.6e}, "
+        f"abs_err={abs_err[worst_idx]:.6e} > limit={tol[worst_idx]:.6e} "
+        f"(atol={atol}, rtol={rtol})"
+    )
+    assert l2_rel <= max_l2_rel, f"{label}: l2_rel={l2_rel:.4e} > max_l2_rel={max_l2_rel}"
+    return max_abs, l2_rel
+
+
 @pytest.fixture(scope="module")
 def real_weights() -> RealLinearAttnWeightsHost:
     mdir = _get_model_dir()
@@ -692,14 +720,26 @@ def test_real_layer_prefill_and_multistep_decode_eager_vs_graph_vs_fp64(
             "Final ssm_state: Eager vs Graph bit mismatch!"
         )
 
-        # 4. Verify Device vs Independent FP64 Reference point-by-point!
-        pre_max, pre_l2 = _err_metrics(y_pre_eager_f32, y_pre_ref)
-        cs_max, cs_l2 = _err_metrics(cs_eager_f32, cs_ref)
-        ss_max, ss_l2 = _err_metrics(ss_eager_f32, ss_ref)
+        # 4. Verify Device vs Independent FP64 Reference point-by-point (atol + rtol*|ref|) AND L2!
+        pre_max, pre_l2 = _assert_pointwise_and_l2(
+            y_pre_eager_f32, y_pre_ref, atol=2.0e-2, rtol=2.5e-2, max_l2_rel=1.5e-2,
+            label="prefill(T=128) y",
+        )
+        cs_max, cs_l2 = _assert_pointwise_and_l2(
+            cs_eager_f32, cs_ref, atol=2.0e-2, rtol=2.5e-2, max_l2_rel=1.5e-2,
+            label="final conv_state",
+        )
+        ss_max, ss_l2 = _assert_pointwise_and_l2(
+            ss_eager_f32, ss_ref, atol=1.0e-2, rtol=2.5e-2, max_l2_rel=1.5e-2,
+            label="final ssm_state",
+        )
         dec_max_all = 0.0
         dec_l2_all = 0.0
         for step in range(n_decode):
-            dm, dl = _err_metrics(y_dec_eager_f32[step], y_dec_refs[step])
+            dm, dl = _assert_pointwise_and_l2(
+                y_dec_eager_f32[step], y_dec_refs[step], atol=2.0e-2, rtol=2.5e-2, max_l2_rel=1.5e-2,
+                label=f"decode step {step} y",
+            )
             dec_max_all = max(dec_max_all, dm)
             dec_l2_all = max(dec_l2_all, dl)
 
@@ -720,12 +760,6 @@ def test_real_layer_prefill_and_multistep_decode_eager_vs_graph_vs_fp64(
             f"EDMA={g_dec.stats.num_edma_ops}, SOB={g_dec.stats.num_virtual_sob_waits}, "
             f"peak_SRAM={g_dec.stats.peak_capture_sram_bytes / (1024**2):.2f} MiB"
         )
-
-        # Strict accuracy assertions for BF16 linear-attention stack vs FP64
-        assert pre_l2 < 1.5e-2, f"Prefill y l2_rel={pre_l2:.4e} too large"
-        assert dec_l2_all < 1.5e-2, f"Decode y worst l2_rel={dec_l2_all:.4e} too large"
-        assert cs_l2 < 1.5e-2, f"Final conv_state l2_rel={cs_l2:.4e} too large"
-        assert ss_l2 < 1.5e-2, f"Final ssm_state l2_rel={ss_l2:.4e} too large"
         assert g_pre.stats.peak_capture_sram_bytes <= gaudi_ctx.sram_capacity
     finally:
         g_pre.close()
@@ -779,11 +813,18 @@ def test_real_layer_prefill_512_and_steady_state_performance_receipt(
         cs_got = layer.conv_state.to_numpy_f32()[slot_id]
         ss_got = layer.ssm_state.to_numpy_f32()[slot_id]
 
-        pre_max, pre_l2 = _err_metrics(y_pre_got, y_pre_ref)
-        dec_max, dec_l2 = _err_metrics(y_dec_got, y_dec_ref)
-        cs_max, cs_l2 = _err_metrics(cs_got, cs_ref)
-        ss_max, ss_l2 = _err_metrics(ss_got, ss_ref)
-        assert pre_l2 < 1.5e-2 and dec_l2 < 1.5e-2 and cs_l2 < 1.5e-2 and ss_l2 < 1.5e-2
+        pre_max, pre_l2 = _assert_pointwise_and_l2(
+            y_pre_got, y_pre_ref, atol=2.0e-2, rtol=2.5e-2, max_l2_rel=1.5e-2, label="prefill(T=512) y"
+        )
+        dec_max, dec_l2 = _assert_pointwise_and_l2(
+            y_dec_got, y_dec_ref, atol=2.0e-2, rtol=2.5e-2, max_l2_rel=1.5e-2, label="post-512 decode y"
+        )
+        cs_max, cs_l2 = _assert_pointwise_and_l2(
+            cs_got, cs_ref, atol=2.0e-2, rtol=2.5e-2, max_l2_rel=1.5e-2, label="post-512 conv_state"
+        )
+        ss_max, ss_l2 = _assert_pointwise_and_l2(
+            ss_got, ss_ref, atol=1.0e-2, rtol=2.5e-2, max_l2_rel=1.5e-2, label="post-512 ssm_state"
+        )
 
         # 2. Steady-state latency comparison: Eager vs Single-Graph (identical weights & buffers)
         # Warmup

@@ -36,6 +36,10 @@ typedef enum fig_delta_decay_mode_t {
   FIG_DELTA_DECAY_PER_KEY = 1, // KDA: log_decay [num_tokens, num_v_heads, head_k_dim] FP32
 } fig_delta_decay_mode_t;
 
+// Optional release callback for pinning foreign/external host tensor owners across
+// async submissions and captured graphs without leaking Python/Torch into C11 ABI.
+typedef void (*fig_release_fn_t)(void* opaque);
+
 // Device address reference mirroring gaudirt::AddrRef:
 //   - Fixed device address : patch_id == 0, graph_id == 0, patch_offset == 0, addr == dev_ptr (0 = absent)
 //   - Patchable graph slot : patch_id > 0, graph_id > 0, patch_offset == byte offset from patched base
@@ -248,8 +252,19 @@ uint64_t fig_context_hbm_allocated_bytes(const fig_context_t* ctx);
 uint64_t fig_context_hbm_peak_bytes(const fig_context_t* ctx);
 
 int32_t fig_context_is_capturing(const fig_context_t* ctx);
+// Monotonic non-zero ID of the currently active capture (0 when not capturing).
+uint64_t fig_context_capture_id(const fig_context_t* ctx);
 uint64_t fig_context_captured_tpc_ops(const fig_context_t* ctx);
 uint64_t fig_context_captured_mme_ops(const fig_context_t* ctx);
+
+// Pins an unmanaged external host owner to either the active capture (when expected_capture_id > 0)
+// or the most recent Eager submission (when expected_capture_id == 0).
+// On FIG_OK, ownership transfers to the native context and release_fn(opaque) is invoked once
+// the owning graph/submission completes; on error, release_fn is NOT invoked.
+int32_t fig_context_pin_external(fig_context_t* ctx,
+                                 uint64_t expected_capture_id,
+                                 void* opaque,
+                                 fig_release_fn_t release_fn);
 
 int32_t fig_buffer_alloc(fig_context_t* ctx, size_t bytes, fig_buffer_t** out_buf);
 
@@ -269,12 +284,9 @@ int32_t fig_copy_d2h(fig_context_t* ctx, void* dst, uint64_t src_addr, size_t by
 int32_t fig_memset_u32(fig_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes);
 
 // =============================================================================
-// Paged Attention Compiled Plan (Metadata-Only Reuse + Composable Capture)
+// Paged Attention Compiled Plan (Metadata-Only Reuse + Topology Epoch + Capture)
 // =============================================================================
 
-// Compiles a FlashInfer paged-attention batch into 1..N GraphExec segments and uploads
-// flat_gather_indices ONCE into [workspace_addr, workspace_addr + gather_index_bytes).
-// Each live compiled plan exclusively owns its claimed workspace byte interval.
 int32_t fig_compiled_plan_create(fig_context_t* ctx,
                                  const fig_plan_request_t* req,
                                  uint64_t workspace_addr,
@@ -283,21 +295,21 @@ int32_t fig_compiled_plan_create(fig_context_t* ctx,
                                  fig_plan_summary_t* out_summary);
 
 // Updates an existing compiled plan in place at the same workspace base address.
-// When only physical page IDs change (same topology, shapes, config, and max_slots),
-// waits for prior in-flight uses, uploads only the new flat_gather_indices, and REUSES
-// the compiled GraphExec without recompilation (*out_reused_graph = 1).
-// When topology or capacities change, compiles the replacement first (strong exception
-// safety), swaps atomically, and sets *out_reused_graph = 0.
+// - Page-ID-only update (*out_reused_graph = 1): topology_epoch stays UNCHANGED; any outer
+//   GraphExec that recorded this plan remains valid and reads the new page table on next launch.
+// - Structural rebuild (*out_reused_graph = 0): compiles replacement first (strong exception
+//   safety), drains in-flight uses of the workspace, uploads new gather indices, and increments
+//   topology_epoch so stale outer graphs fail fast before submitting.
 int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
                                  const fig_plan_request_t* req,
                                  size_t workspace_bytes,
                                  fig_plan_summary_t* out_summary,
                                  uint32_t* out_reused_graph);
 
-// Waits for any in-flight run() of `plan` to complete.
+uint64_t fig_compiled_plan_topology_epoch(const fig_compiled_plan_t* plan);
+
 int32_t fig_compiled_plan_wait(fig_compiled_plan_t* plan);
 
-// Launches compiled paged attention asynchronously on ctx's Compute Stream (zero sync!).
 int32_t fig_compiled_plan_run(fig_compiled_plan_t* plan,
                               uint64_t q_addr,
                               uint64_t k_cache_addr,
@@ -306,18 +318,20 @@ int32_t fig_compiled_plan_run(fig_compiled_plan_t* plan,
 
 // Records a single-segment paged-attention plan flatly into the active outer capture
 // via L2 batch_paged_attention_sram (supports fixed addresses and PatchSlots).
-// Multi-segment plans (>1 GraphExec segment) return FIG_ERR_UNSUPPORTED.
+// Binds the outer graph to `plan`'s current topology_epoch and live lease; structural plan()
+// rebuilds or plan destruction invalidate future launches of the recorded outer graph.
 int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
                                  fig_addr_t q_addr,
                                  fig_addr_t k_cache_addr,
                                  fig_addr_t v_cache_addr,
                                  fig_addr_t out_addr);
 
-// Waits for any in-flight run() of `plan` before releasing its exclusive workspace claim.
+// Drains any in-flight run() or outer GraphExec using this plan's workspace, invalidates its
+// lease for future outer graph launches, and releases its exclusive workspace claim.
 void fig_compiled_plan_destroy(fig_compiled_plan_t* plan);
 
 // Appends K/V tokens [nnz, num_kv_heads, head_dim] BF16 into paged KV cache (NHD or HND)
-// asynchronously on ctx's Compute Stream using pre-computed device or host slots.
+// asynchronously on ctx's Compute Stream using pre-computed host or device slots.
 int32_t fig_append_paged_kv_host_slots(fig_context_t* ctx,
                                        uint64_t key_addr,
                                        uint64_t value_addr,
@@ -331,13 +345,14 @@ int32_t fig_append_paged_kv_host_slots(fig_context_t* ctx,
                                        uint32_t page_size,
                                        uint32_t kv_layout);
 
+// Composable device-slot append accepting fig_addr_t (works in Eager, static Capture & PatchParam).
 int32_t fig_append_paged_kv_dev_slots(fig_context_t* ctx,
-                                      uint64_t key_addr,
-                                      uint64_t value_addr,
-                                      uint64_t dev_slots_addr,
+                                      fig_addr_t key_addr,
+                                      fig_addr_t value_addr,
+                                      fig_addr_t dev_slots_addr,
                                       uint32_t nnz,
-                                      uint64_t k_cache_addr,
-                                      uint64_t v_cache_addr,
+                                      fig_addr_t k_cache_addr,
+                                      fig_addr_t v_cache_addr,
                                       uint32_t num_kv_heads,
                                       uint32_t head_dim,
                                       uint32_t max_num_pages,
@@ -358,9 +373,23 @@ int32_t fig_capture_end(fig_context_t* ctx, fig_graph_t** out_graph);
 
 void fig_capture_abort(fig_context_t* ctx);
 
+// Updates a base PatchParam slot address. Validates against the slot's recorded minimum
+// required byte span (for managed buffers automatically, and against buffer_bytes when > 0).
+// On error, leaves the prior binding untouched so the graph remains launchable.
+// If external_release_fn != NULL, pins external_opaque to this slot (and retains it across
+// every launched submission using this binding until that submission completes).
+int32_t fig_graph_set_addr_checked(fig_graph_t* graph,
+                                   fig_addr_t param,
+                                   uint64_t new_addr,
+                                   size_t buffer_bytes,
+                                   void* external_opaque,
+                                   fig_release_fn_t external_release_fn);
+
 int32_t fig_graph_set_addr(fig_graph_t* graph,
                            fig_addr_t param,
                            uint64_t new_addr);
+
+uint64_t fig_graph_slot_required_bytes(const fig_graph_t* graph, fig_addr_t param);
 
 int32_t fig_graph_launch(fig_context_t* ctx, fig_graph_t* graph);
 

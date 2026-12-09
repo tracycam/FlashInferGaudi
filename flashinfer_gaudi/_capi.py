@@ -24,6 +24,8 @@ FIG_KV_HND = 1
 FIG_DELTA_DECAY_SCALAR = 0
 FIG_DELTA_DECAY_PER_KEY = 1
 
+FIG_RELEASE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
 
 class FigAddr(ctypes.Structure):
     _fields_ = [
@@ -282,11 +284,17 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.fig_context_is_capturing.argtypes = [vp]
         lib.fig_context_is_capturing.restype = i32
 
+        lib.fig_context_capture_id.argtypes = [vp]
+        lib.fig_context_capture_id.restype = u64
+
         lib.fig_context_captured_tpc_ops.argtypes = [vp]
         lib.fig_context_captured_tpc_ops.restype = u64
 
         lib.fig_context_captured_mme_ops.argtypes = [vp]
         lib.fig_context_captured_mme_ops.restype = u64
+
+        lib.fig_context_pin_external.argtypes = [vp, u64, vp, FIG_RELEASE_FN]
+        lib.fig_context_pin_external.restype = i32
 
         lib.fig_buffer_alloc.argtypes = [vp, sz, pvp]
         lib.fig_buffer_alloc.restype = i32
@@ -328,6 +336,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.fig_compiled_plan_update.restype = i32
 
+        lib.fig_compiled_plan_topology_epoch.argtypes = [vp]
+        lib.fig_compiled_plan_topology_epoch.restype = u64
+
         lib.fig_compiled_plan_wait.argtypes = [vp]
         lib.fig_compiled_plan_wait.restype = i32
 
@@ -346,7 +357,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.fig_append_paged_kv_host_slots.restype = i32
 
         lib.fig_append_paged_kv_dev_slots.argtypes = [
-            vp, u64, u64, u64, u32, u64, u64, u32, u32, u32, u32, u32,
+            vp, FigAddr, FigAddr, FigAddr, u32, FigAddr, FigAddr, u32, u32, u32, u32, u32,
         ]
         lib.fig_append_paged_kv_dev_slots.restype = i32
 
@@ -362,8 +373,14 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.fig_capture_abort.argtypes = [vp]
         lib.fig_capture_abort.restype = None
 
+        lib.fig_graph_set_addr_checked.argtypes = [vp, FigAddr, u64, sz, vp, FIG_RELEASE_FN]
+        lib.fig_graph_set_addr_checked.restype = i32
+
         lib.fig_graph_set_addr.argtypes = [vp, FigAddr, u64]
         lib.fig_graph_set_addr.restype = i32
+
+        lib.fig_graph_slot_required_bytes.argtypes = [vp, FigAddr]
+        lib.fig_graph_slot_required_bytes.restype = u64
 
         lib.fig_graph_launch.argtypes = [vp, vp]
         lib.fig_graph_launch.restype = i32

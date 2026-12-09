@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
-from ._capi import FigAddr, FigGraphStats, check_status, get_lib
+from ._capi import FIG_RELEASE_FN, FigAddr, FigGraphStats, check_status, get_lib
 from .device import (
     GaudiContext,
+    _DeviceStorage,
+    _RELEASE_EXT_PIN_CB,
+    _alloc_ext_pin,
+    _cancel_ext_pin,
     _shape_numel,
     dtype_itemsize,
     extract_device_view,
@@ -41,7 +45,12 @@ class GraphStats:
 
 
 class PatchParam:
-    """Hot-patchable device address slot bound to a GaudiGraph (supports byte offsets & typed views)."""
+    """Hot-patchable device address slot bound to a GaudiGraph (supports byte offsets & typed views).
+
+    Only the root PatchParam returned by `GaudiGraph.param_addr()` (`is_base == True`) may be
+    rebound via `GaudiGraph.set_addr()`. Derived views/slices (even at byte offset 0) always have
+    `is_base == False`, preventing a narrow slice from shrinking the whole slot's capacity check.
+    """
 
     def __init__(
         self,
@@ -51,6 +60,7 @@ class PatchParam:
         shape: Optional[Tuple[int, ...]] = None,
         dtype: Optional[str] = None,
         nbytes: Optional[int] = None,
+        is_root: bool = False,
     ) -> None:
         self._ctx = ctx
         self._c_addr = FigAddr(
@@ -62,6 +72,7 @@ class PatchParam:
         self._shape = tuple(int(d) for d in shape) if shape is not None else None
         self._dtype = normalize_dtype(dtype) if dtype is not None else None
         self._nbytes = int(nbytes) if nbytes is not None else None
+        self._is_root = bool(is_root)
 
     @property
     def ctx(self) -> GaudiContext:
@@ -81,7 +92,7 @@ class PatchParam:
 
     @property
     def is_base(self) -> bool:
-        return int(self._c_addr.patch_offset) == 0
+        return self._is_root and int(self._c_addr.patch_offset) == 0
 
     @property
     def shape(self) -> Optional[Tuple[int, ...]]:
@@ -97,13 +108,15 @@ class PatchParam:
 
     def byte_offset(self, offset: int) -> "PatchParam":
         off = int(offset)
+        if int(self._c_addr.patch_offset) + off < 0:
+            raise ValueError(f"PatchParam.byte_offset: resulting offset < 0 ({self._c_addr.patch_offset} + {off})")
         derived = FigAddr(
             addr=(int(self._c_addr.addr) + off) & 0xFFFFFFFFFFFFFFFF,
             graph_id=self._c_addr.graph_id,
             patch_id=self._c_addr.patch_id,
             patch_offset=int(self._c_addr.patch_offset) + off,
         )
-        return PatchParam(self._ctx, derived)
+        return PatchParam(self._ctx, derived, is_root=False)
 
     def __add__(self, offset: int) -> "PatchParam":
         return self.byte_offset(offset)
@@ -117,7 +130,9 @@ class PatchParam:
             if self._dtype is not None
             else self._nbytes
         )
-        return PatchParam(self._ctx, self._c_addr, shape=shp, dtype=self._dtype, nbytes=nbytes)
+        return PatchParam(
+            self._ctx, self._c_addr, shape=shp, dtype=self._dtype, nbytes=nbytes, is_root=False
+        )
 
     def slice(self, byte_offset: int, shape: Sequence[int], dtype: Any) -> "PatchParam":
         """Create a typed sub-view sharing the same underlying PatchSlot at +byte_offset."""
@@ -137,7 +152,7 @@ class PatchParam:
             patch_id=self._c_addr.patch_id,
             patch_offset=int(self._c_addr.patch_offset) + off,
         )
-        return PatchParam(self._ctx, derived, shape=shp, dtype=dt, nbytes=sz)
+        return PatchParam(self._ctx, derived, shape=shp, dtype=dt, nbytes=sz, is_root=False)
 
 
 class GaudiGraph:
@@ -157,9 +172,11 @@ class GaudiGraph:
         self._handle: Optional[ctypes.c_void_p] = None
         self._stats: Optional[GraphStats] = None
         self._capturing: bool = False
-        self._fixed_owners: list[Any] = []
-        self._fixed_owner_ids: set[int] = set()
-        self._bound_owners: dict[int, Any] = {}
+        # Slot-owned capacity floor (never shrinkable via derived views/slices);
+        # reinforced by native C++ `fig_graph_slot_required_bytes` & `fig_graph_set_addr_checked`.
+        self._slot_min_bytes: dict[int, int] = {}
+        # Legacy pure-host stub fallback for external owners when C++ pin API is absent.
+        self._legacy_bound_owners: dict[int, Any] = {}
 
     @property
     def ctx(self) -> GaudiContext:
@@ -175,21 +192,21 @@ class GaudiGraph:
             raise RuntimeError("GaudiGraph has not been compiled yet (or has been closed)")
         return self._stats
 
-    def _record_fixed_owners(self, owners: Iterable[Any]) -> None:
-        for obj in owners:
-            if obj is None:
-                continue
-            oid = id(obj)
-            if oid not in self._fixed_owner_ids:
-                self._fixed_owner_ids.add(oid)
-                self._fixed_owners.append(obj)
+    def slot_required_bytes(self, param: PatchParam) -> int:
+        """Minimum buffer size in bytes required by this graph for `param`'s underlying PatchSlot."""
+        py_req = self._slot_min_bytes.get(param.patch_id, 0)
+        if self._handle is not None:
+            fn = getattr(get_lib(), "fig_graph_slot_required_bytes", None)
+            if fn is not None:
+                c_req = int(fn(self._handle, param._c_addr))
+                return max(py_req, c_req)
+        return py_req
 
     def __enter__(self) -> "GaudiGraph":
         if self._handle is not None or self._capturing:
             raise RuntimeError("GaudiGraph cannot be entered more than once")
         check_status(get_lib().fig_capture_begin(self._ctx.handle))
         self._capturing = True
-        self._ctx._set_active_capture(self)
         return self
 
     def param_addr(self, initial: Optional[Any] = None) -> PatchParam:
@@ -214,29 +231,32 @@ class GaudiGraph:
                 self._ctx.handle, ctypes.c_uint64(initial_ptr), ctypes.byref(out)
             )
         )
+        pid = int(out.patch_id)
+        if nbytes is not None:
+            self._slot_min_bytes[pid] = max(self._slot_min_bytes.get(pid, 0), nbytes)
         if owner is not None:
-            self._bound_owners[int(out.patch_id)] = owner
-        return PatchParam(self._ctx, out, shape=shape, dtype=dtype, nbytes=nbytes)
+            if hasattr(get_lib(), "fig_context_pin_external"):
+                if not isinstance(owner, _DeviceStorage):
+                    self._ctx._pin_op_owners((owner,))
+            else:
+                self._legacy_bound_owners[pid] = owner
+        return PatchParam(self._ctx, out, shape=shape, dtype=dtype, nbytes=nbytes, is_root=True)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self._capturing = False
-        if self._ctx._get_active_capture() is self:
-            self._ctx._set_active_capture(None)
         lib = get_lib()
         if exc_type is not None:
             lib.fig_capture_abort(self._ctx.handle)
-            self._fixed_owners.clear()
-            self._fixed_owner_ids.clear()
-            self._bound_owners.clear()
+            self._slot_min_bytes.clear()
+            self._legacy_bound_owners.clear()
             return
         out = ctypes.c_void_p()
         try:
             check_status(lib.fig_capture_end(self._ctx.handle, ctypes.byref(out)))
         except Exception:
             lib.fig_capture_abort(self._ctx.handle)
-            self._fixed_owners.clear()
-            self._fixed_owner_ids.clear()
-            self._bound_owners.clear()
+            self._slot_min_bytes.clear()
+            self._legacy_bound_owners.clear()
             raise
         self._handle = out
         st = FigGraphStats()
@@ -250,19 +270,46 @@ class GaudiGraph:
             raise TypeError("GaudiGraph.set_addr() expects a PatchParam")
         if not param.is_base:
             raise ValueError(
-                "GaudiGraph.set_addr() must be called on the base PatchParam (patch_offset == 0)"
+                "GaudiGraph.set_addr() must be called on the root PatchParam returned by "
+                "param_addr(), not a derived view or slice"
             )
         view = extract_device_view(tensor, "tensor", expected_ctx=self._ctx)
-        if param.nbytes is not None and view.nbytes < param.nbytes:
+        req_bytes = self.slot_required_bytes(param)
+        if req_bytes > 0 and view.nbytes < req_bytes:
             raise ValueError(
-                f"GaudiGraph.set_addr(): buffer too small ({view.nbytes} < expected {param.nbytes} bytes)"
+                f"GaudiGraph.set_addr(): buffer too small for PatchSlot #{param.patch_id} "
+                f"({view.nbytes} < required {req_bytes} bytes)"
             )
-        check_status(
-            get_lib().fig_graph_set_addr(
-                self._handle, param._c_addr, ctypes.c_uint64(view.data_ptr)
+
+        lib = get_lib()
+        checked_fn = getattr(lib, "fig_graph_set_addr_checked", None)
+        if checked_fn is not None:
+            is_ext = view.owner is not None and not isinstance(view.owner, _DeviceStorage)
+            tok = 0
+            tok_ptr = ctypes.c_void_p(0)
+            cb = FIG_RELEASE_FN(0)
+            if is_ext:
+                tok, tok_ptr = _alloc_ext_pin(view.owner)
+                cb = _RELEASE_EXT_PIN_CB
+            rc = checked_fn(
+                self._handle,
+                param._c_addr,
+                ctypes.c_uint64(view.data_ptr),
+                ctypes.c_size_t(view.nbytes),
+                tok_ptr,
+                cb,
             )
-        )
-        self._bound_owners[param.patch_id] = view.owner
+            if rc != 0:
+                if is_ext:
+                    _cancel_ext_pin(tok)
+                check_status(rc)
+        else:
+            check_status(
+                lib.fig_graph_set_addr(
+                    self._handle, param._c_addr, ctypes.c_uint64(view.data_ptr)
+                )
+            )
+            self._legacy_bound_owners[param.patch_id] = view.owner
 
     def launch(self, *, ctx: Optional[GaudiContext] = None) -> None:
         if self._handle is None:
@@ -270,19 +317,20 @@ class GaudiGraph:
         eff_ctx = self._ctx if ctx is None else ctx
         if not eff_ctx.same_context(self._ctx):
             raise ValueError("GaudiGraph.launch(): ctx belongs to a different native GaudiContext")
-        check_status(get_lib().fig_graph_launch(eff_ctx.handle, self._handle))
-        owners: list[Any] = list(self._fixed_owners)
-        owners.extend(self._bound_owners.values())
-        eff_ctx._retain_inflight(owners)
+        lib = get_lib()
+        check_status(lib.fig_graph_launch(eff_ctx.handle, self._handle))
+        # On native C++ builds, FigContextImpl retains all fixed buffers, bound PatchSlot
+        # buffers, and ExternalPins per launched submission automatically (single FFI call!).
+        if not hasattr(lib, "fig_context_pin_external") and self._legacy_bound_owners:
+            eff_ctx._retain_inflight(self._legacy_bound_owners.values())
 
     def close(self) -> None:
         if self._handle is not None:
             h = self._handle
             self._handle = None
             self._stats = None
-            self._fixed_owners.clear()
-            self._fixed_owner_ids.clear()
-            self._bound_owners.clear()
+            self._slot_min_bytes.clear()
+            self._legacy_bound_owners.clear()
             get_lib().fig_graph_destroy(h)
 
     def __del__(self) -> None:

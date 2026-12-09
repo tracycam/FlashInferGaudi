@@ -402,7 +402,7 @@ def append_paged_kv_cache(
             _parse_kv_layout(layout),
         )
     )
-    eff_ctx._retain_inflight((k_in.owner, v_in.owner, k_cache.owner, v_cache.owner))
+    eff_ctx._pin_op_owners((k_in.owner, v_in.owner, k_cache.owner, v_cache.owner))
 
 
 def append_paged_kv_cache_with_slots(
@@ -412,38 +412,99 @@ def append_paged_kv_cache_with_slots(
     paged_kv_cache: Tuple[Any, Any],
     kv_layout: str = "NHD",
     *,
+    nnz: Optional[int] = None,
+    num_kv_heads: Optional[int] = None,
+    head_dim: Optional[int] = None,
+    num_pages: Optional[int] = None,
+    page_size: Optional[int] = None,
     ctx: Optional[GaudiContext] = None,
 ) -> None:
-    """Zero-H2D paged KV-cache append reusing a pre-uploaded [nnz] INT32 device slot buffer across layers."""
+    """Zero-H2D paged KV-cache append (Eager, static Capture & PatchParam) reusing [nnz] INT32 slots."""
     layout = "HND" if _parse_kv_layout(kv_layout) == FIG_KV_HND else "NHD"
-    k_in = extract_device_view(append_key, "append_key", expected_ctx=ctx)
-    v_in = extract_device_view(append_value, "append_value", expected_ctx=ctx)
-    s_in = extract_device_view(dev_slots, "dev_slots", expected_ctx=ctx)
-    eff_ctx = ctx or k_in.ctx or v_in.ctx or s_in.ctx
-    k_cache, v_cache, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
-        paged_kv_cache, layout, expected_ctx=eff_ctx
-    )
-    eff_ctx = eff_ctx or k_cache.ctx or v_cache.ctx
+    if not isinstance(paged_kv_cache, (tuple, list)) or len(paged_kv_cache) != 2:
+        raise TypeError("paged_kv_cache must be a 2-tuple (k_cache, v_cache)")
+    eff_ctx = ctx
+    for obj in (append_key, append_value, dev_slots, paged_kv_cache[0], paged_kv_cache[1]):
+        c = obj.ctx if isinstance(obj, PatchParam) else getattr(obj, "ctx", None)
+        if isinstance(c, GaudiContext):
+            if eff_ctx is None:
+                eff_ctx = c
+            elif not eff_ctx.same_context(c):
+                raise ValueError("append_paged_kv_cache_with_slots: mismatched GaudiContext")
     if eff_ctx is None:
         raise ValueError("append_paged_kv_cache_with_slots: pass ctx=GaudiContext")
-    k_in = extract_device_view(append_key, "append_key", expected_ctx=eff_ctx)
-    v_in = extract_device_view(append_value, "append_value", expected_ctx=eff_ctx)
-    s_in = extract_device_view(dev_slots, "dev_slots", expected_ctx=eff_ctx)
-    k_cache, v_cache, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
-        paged_kv_cache, layout, expected_ctx=eff_ctx
-    )
-    if k_in.dtype != "bfloat16" or v_in.dtype != "bfloat16" or s_in.dtype != "int32":
-        raise ValueError("append_key/value must be bfloat16 and dev_slots must be int32")
-    if k_in.shape != v_in.shape or len(k_in.shape) != 3:
-        raise ValueError("append_key/value must have shape [nnz, H_kv, D]")
-    nnz, in_kv_heads, in_hd = k_in.shape
-    if s_in.shape != (nnz,) or in_kv_heads != num_kv_heads or in_hd != head_dim:
-        raise ValueError("Shape mismatch between append_key/value, dev_slots, and paged_kv_cache")
-    if _intervals_overlap(k_cache.data_ptr, k_cache.nbytes, v_cache.data_ptr, v_cache.nbytes):
+
+    def _res(obj: Any, name: str):
+        if isinstance(obj, PatchParam):
+            if not obj.ctx.same_context(eff_ctx):
+                raise ValueError(f"{name}: PatchParam belongs to a different GaudiContext")
+            return obj._c_addr, obj.shape, obj.dtype, None, None
+        v = extract_device_view(obj, name, expected_ctx=eff_ctx)
+        return FigAddr(addr=v.data_ptr, graph_id=0, patch_id=0, patch_offset=0), v.shape, v.dtype, v.owner, v
+
+    k_addr, k_shp, k_dt, k_own, k_v = _res(append_key, "append_key")
+    v_addr, v_shp, v_dt, v_own, v_v = _res(append_value, "append_value")
+    s_addr, s_shp, s_dt, s_own, s_v = _res(dev_slots, "dev_slots")
+    kc_addr, kc_shp, kc_dt, kc_own, kc_v = _res(paged_kv_cache[0], "k_cache")
+    vc_addr, vc_shp, vc_dt, vc_own, vc_v = _res(paged_kv_cache[1], "v_cache")
+
+    for nm, dt, exp in (
+        ("append_key", k_dt, "bfloat16"),
+        ("append_value", v_dt, "bfloat16"),
+        ("dev_slots", s_dt, "int32"),
+        ("k_cache", kc_dt, "bfloat16"),
+        ("v_cache", vc_dt, "bfloat16"),
+    ):
+        if dt is not None and dt != exp:
+            raise ValueError(f"append_paged_kv_cache_with_slots: {nm} must be {exp}, got {dt}")
+
+    eff_nnz = nnz
+    eff_hkv = num_kv_heads
+    eff_hd = head_dim
+    eff_np = num_pages
+    eff_ps = page_size
+    if k_shp is not None:
+        if len(k_shp) != 3:
+            raise ValueError(f"append_key must have shape [nnz, H_kv, D], got {k_shp}")
+        eff_nnz = k_shp[0] if eff_nnz is None else eff_nnz
+        eff_hkv = k_shp[1] if eff_hkv is None else eff_hkv
+        eff_hd = k_shp[2] if eff_hd is None else eff_hd
+    if kc_shp is not None:
+        if len(kc_shp) != 4:
+            raise ValueError(f"k_cache must be 4D, got {kc_shp}")
+        if layout == "NHD":
+            c_np, c_ps, c_hkv, c_hd = kc_shp
+        else:
+            c_np, c_hkv, c_ps, c_hd = kc_shp
+        eff_np = c_np if eff_np is None else eff_np
+        eff_ps = c_ps if eff_ps is None else eff_ps
+        eff_hkv = c_hkv if eff_hkv is None else eff_hkv
+        eff_hd = c_hd if eff_hd is None else eff_hd
+    if None in (eff_nnz, eff_hkv, eff_hd, eff_np, eff_ps):
+        raise ValueError("append_paged_kv_cache_with_slots: missing shape metadata for unshaped PatchParams")
+
+    exp_kv_in = (eff_nnz, eff_hkv, eff_hd)
+    exp_cache = (eff_np, eff_ps, eff_hkv, eff_hd) if layout == "NHD" else (eff_np, eff_hkv, eff_ps, eff_hd)
+    if k_shp is not None and k_shp != exp_kv_in:
+        raise ValueError(f"append_key shape {k_shp} != expected {exp_kv_in}")
+    if v_shp is not None and v_shp != exp_kv_in:
+        raise ValueError(f"append_value shape {v_shp} != expected {exp_kv_in}")
+    if s_shp is not None and s_shp != (eff_nnz,):
+        raise ValueError(f"dev_slots shape {s_shp} != expected {(eff_nnz,)}")
+    if kc_shp is not None and kc_shp != exp_cache:
+        raise ValueError(f"k_cache shape {kc_shp} != expected {exp_cache}")
+    if vc_shp is not None and vc_shp != exp_cache:
+        raise ValueError(f"v_cache shape {vc_shp} != expected {exp_cache}")
+
+    if kc_v is not None and vc_v is not None and _intervals_overlap(
+        kc_v.data_ptr, kc_v.nbytes, vc_v.data_ptr, vc_v.nbytes
+    ):
         raise ValueError("append_paged_kv_cache_with_slots: k_cache and v_cache must not overlap")
-    for dst_name, dst in (("k_cache", k_cache), ("v_cache", v_cache)):
-        for src_name, src in (("append_key", k_in), ("append_value", v_in), ("dev_slots", s_in)):
-            if _intervals_overlap(dst.data_ptr, dst.nbytes, src.data_ptr, src.nbytes):
+    for dst_name, dst in (("k_cache", kc_v), ("v_cache", vc_v)):
+        if dst is None:
+            continue
+        for src_name, src in (("append_key", k_v), ("append_value", v_v), ("dev_slots", s_v)):
+            if src is not None and _intervals_overlap(dst.data_ptr, dst.nbytes, src.data_ptr, src.nbytes):
                 raise ValueError(
                     f"append_paged_kv_cache_with_slots: {dst_name} must not overlap {src_name}"
                 )
@@ -451,20 +512,20 @@ def append_paged_kv_cache_with_slots(
     check_status(
         get_lib().fig_append_paged_kv_dev_slots(
             eff_ctx.handle,
-            k_in.data_ptr,
-            v_in.data_ptr,
-            s_in.data_ptr,
-            nnz,
-            k_cache.data_ptr,
-            v_cache.data_ptr,
-            num_kv_heads,
-            head_dim,
-            num_pages,
-            page_size,
-            _parse_kv_layout(layout),
+            k_addr,
+            v_addr,
+            s_addr,
+            ctypes.c_uint32(eff_nnz),
+            kc_addr,
+            vc_addr,
+            ctypes.c_uint32(eff_hkv),
+            ctypes.c_uint32(eff_hd),
+            ctypes.c_uint32(eff_np),
+            ctypes.c_uint32(eff_ps),
+            ctypes.c_uint32(_parse_kv_layout(layout)),
         )
     )
-    eff_ctx._retain_inflight((k_in.owner, v_in.owner, s_in.owner, k_cache.owner, v_cache.owner))
+    eff_ctx._pin_op_owners((k_own, v_own, s_own, kc_own, vc_own))
 
 
 class _BasePagedKVCacheWrapper:
@@ -507,6 +568,14 @@ class _BasePagedKVCacheWrapper:
     def last_plan_reused_graph(self) -> bool:
         """True if the most recent plan() call reused the compiled GraphExec (metadata-only update)."""
         return self._last_plan_reused_graph
+
+    @property
+    def topology_epoch(self) -> int:
+        """Current structural topology epoch of the active compiled plan (0 if unplanned)."""
+        if self._plan is None:
+            return 0
+        fn = getattr(get_lib(), "fig_compiled_plan_topology_epoch", None)
+        return int(fn(self._plan)) if fn is not None else 1
 
     def _plan_impl(
         self,
@@ -658,7 +727,7 @@ class _BasePagedKVCacheWrapper:
                 ctypes.c_uint64(out_view.data_ptr),
             )
         )
-        self._ctx._retain_inflight(
+        self._ctx._pin_op_owners(
             (q_view.owner, k_view.owner, v_view.owner, out_view.owner, self._plan_ws_owner)
         )
         return out_obj
@@ -736,9 +805,7 @@ class _BasePagedKVCacheWrapper:
         check_status(
             get_lib().fig_compiled_plan_record(self._plan, q_addr, k_addr, v_addr, out_addr)
         )
-        active_cap = self._ctx._get_active_capture()
-        if active_cap is not None:
-            active_cap._record_fixed_owners(fixed_owners)
+        self._ctx._pin_op_owners(fixed_owners)
         return out
 
     def end_forward(self) -> None:

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Demand-driven composable L1/L2 operator wrappers for FlashInferGaudi.
-// Every op accepts fig_addr_t (fixed HBM address or PatchParam + byte offset) and works
-// identically in Eager mode and outer single-graph Stream Capture.
+// Every op accepts fig_addr_t (fixed HBM address or PatchParam + byte offset), tracks
+// exact byte spans on PatchSlots for graph rebind capacity checks, and works identically
+// in Eager mode and outer single-graph Stream Capture.
 #include "flashinfer_gaudi_internal.hpp"
 
 #include <cmath>
@@ -20,6 +21,20 @@ void check_eager_refs(const FigContextImpl& c,
       require_eager_fixed(r, op_name);
     }
   }
+}
+
+size_t matrix_span_bytes(uint32_t batch, uint32_t rows, uint32_t fcd,
+                         uint32_t ld, int64_t stride, size_t elem_bytes,
+                         const char* what) {
+  if (batch == 0u || rows == 0u || fcd == 0u) return 0u;
+  const size_t eff_ld = (ld == 0u) ? static_cast<size_t>(fcd) : static_cast<size_t>(ld);
+  const size_t eff_stride = (stride < 0)
+                                ? checked_mul_sz(rows, eff_ld, what)
+                                : static_cast<size_t>(stride);
+  const size_t batch_span = checked_mul_sz(batch - 1u, eff_stride, what);
+  const size_t row_span = checked_mul_sz(rows - 1u, eff_ld, what);
+  const size_t total_elems = checked_add_sz(checked_add_sz(batch_span, row_span, what), fcd, what);
+  return checked_mul_sz(total_elems, elem_bytes, what);
 }
 
 gaudirt::ops::CausalConv1dConfig parse_conv1d_config(
@@ -78,7 +93,15 @@ int32_t fig_gemm(fig_context_t* ctx, const fig_gemm_params_t* params) {
     gp.stride_c = params->stride_c;
 
     c.stream.gemm(gp);
-    c.track_op_operands({params->a, params->b}, {params->c});
+
+    const size_t in_b = gaudirt::dtype_size(gp.dtype_in);
+    const size_t out_b = gaudirt::dtype_size(gp.dtype_out);
+    const size_t a_bytes = matrix_span_bytes(gp.batch, gp.M, gp.K, gp.lda, gp.stride_a, in_b, "fig_gemm A");
+    const size_t b_bytes = matrix_span_bytes(
+        gp.batch, gp.trans_b ? gp.N : gp.K, gp.trans_b ? gp.K : gp.N,
+        gp.ldb, gp.stride_b, in_b, "fig_gemm B");
+    const size_t c_bytes = matrix_span_bytes(gp.batch, gp.M, gp.N, gp.ldc, gp.stride_c, out_b, "fig_gemm C");
+    c.track_op_operands({{params->a, a_bytes}, {params->b, b_bytes}}, {{params->c, c_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -108,7 +131,18 @@ int32_t fig_edma_copy_2d(fig_context_t* ctx,
     ep.dst_stride = dst_stride;
     ep.src_stride = src_stride;
     c.stream.edma_copy_2d(ep);
-    c.track_op_operands({src}, {dst});
+
+    const size_t eff_ss = (src_stride == 0u) ? static_cast<size_t>(row_bytes) : static_cast<size_t>(src_stride);
+    const size_t eff_ds = (dst_stride == 0u) ? static_cast<size_t>(row_bytes) : static_cast<size_t>(dst_stride);
+    const size_t src_bytes = (rows == 0u)
+                                 ? 0u
+                                 : checked_add_sz(checked_mul_sz(rows - 1u, eff_ss, "fig_edma_copy_2d"),
+                                                  row_bytes, "fig_edma_copy_2d");
+    const size_t dst_bytes = (rows == 0u)
+                                 ? 0u
+                                 : checked_add_sz(checked_mul_sz(rows - 1u, eff_ds, "fig_edma_copy_2d"),
+                                                  row_bytes, "fig_edma_copy_2d");
+    c.track_op_operands({{src, src_bytes}}, {{dst, dst_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -145,9 +179,22 @@ int32_t fig_causal_conv1d_prefill(fig_context_t* ctx,
         to_addr_ref(has_initial_state),
         to_addr_ref(conv_state), to_addr_ref(out),
         num_tokens, batch_size);
+
+    const size_t wb = gaudirt::dtype_size(ccfg.weight_dtype);
+    const size_t x_bytes = checked_mul_sz(checked_mul_sz(num_tokens, ccfg.dim, "conv1d"), 2u, "conv1d");
+    const size_t w_bytes = checked_mul_sz(checked_mul_sz(ccfg.width, ccfg.dim, "conv1d"), wb, "conv1d");
+    const size_t b_bytes = (bias.patch_id != 0u || bias.addr != 0ull)
+                               ? checked_mul_sz(ccfg.dim, wb, "conv1d")
+                               : 0u;
+    const size_t qsl_bytes = checked_mul_sz(static_cast<size_t>(batch_size) + 1u, 4u, "conv1d");
+    const size_t idx_bytes = checked_mul_sz(batch_size, 4u, "conv1d");
+    const size_t st_bytes = checked_mul_sz(
+        checked_mul_sz(ccfg.num_slots, ccfg.state_len, "conv1d"),
+        checked_mul_sz(ccfg.dim, 2u, "conv1d"), "conv1d");
     c.track_op_operands(
-        {x, weight, bias, query_start_loc, cache_indices, has_initial_state},
-        {conv_state, out});
+        {{x, x_bytes}, {weight, w_bytes}, {bias, b_bytes},
+         {query_start_loc, qsl_bytes}, {cache_indices, idx_bytes}, {has_initial_state, idx_bytes}},
+        {{conv_state, st_bytes}, {out, x_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -179,7 +226,20 @@ int32_t fig_causal_conv1d_update(fig_context_t* ctx,
         to_addr_ref(state_indices),
         to_addr_ref(conv_state), to_addr_ref(out),
         batch_size);
-    c.track_op_operands({x, weight, bias, state_indices}, {conv_state, out});
+
+    const size_t wb = gaudirt::dtype_size(ccfg.weight_dtype);
+    const size_t x_bytes = checked_mul_sz(checked_mul_sz(batch_size, ccfg.dim, "conv1d"), 2u, "conv1d");
+    const size_t w_bytes = checked_mul_sz(checked_mul_sz(ccfg.width, ccfg.dim, "conv1d"), wb, "conv1d");
+    const size_t b_bytes = (bias.patch_id != 0u || bias.addr != 0ull)
+                               ? checked_mul_sz(ccfg.dim, wb, "conv1d")
+                               : 0u;
+    const size_t idx_bytes = checked_mul_sz(batch_size, 4u, "conv1d");
+    const size_t st_bytes = checked_mul_sz(
+        checked_mul_sz(ccfg.num_slots, ccfg.state_len, "conv1d"),
+        checked_mul_sz(ccfg.dim, 2u, "conv1d"), "conv1d");
+    c.track_op_operands(
+        {{x, x_bytes}, {weight, w_bytes}, {bias, b_bytes}, {state_indices, idx_bytes}},
+        {{conv_state, st_bytes}, {out, x_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -214,12 +274,58 @@ int32_t fig_delta_rule_prepare_gates(fig_context_t* ctx,
         to_addr_ref(a_log), to_addr_ref(dt_bias),
         to_addr_ref(out_log_decay), to_addr_ref(out_beta),
         num_tokens, num_v_heads, rdt, pdt);
-    c.track_op_operands({a_raw, b_raw, a_log, dt_bias}, {out_log_decay, out_beta});
+
+    const size_t elems = checked_mul_sz(num_tokens, num_v_heads, "delta_rule_prepare_gates");
+    const size_t raw_bytes = checked_mul_sz(elems, gaudirt::dtype_size(rdt), "delta_rule_prepare_gates");
+    const size_t param_bytes = checked_mul_sz(num_v_heads, gaudirt::dtype_size(pdt), "delta_rule_prepare_gates");
+    const size_t out_bytes = checked_mul_sz(elems, sizeof(float), "delta_rule_prepare_gates");
+    c.track_op_operands(
+        {{a_raw, raw_bytes}, {b_raw, raw_bytes}, {a_log, param_bytes}, {dt_bias, param_bytes}},
+        {{out_log_decay, out_bytes}, {out_beta, out_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
 }
+
+namespace {
+
+void track_delta_rule_spans(FigContextImpl& c,
+                            const gaudirt::ops::DeltaRuleConfig& dcfg,
+                            fig_addr_t q, fig_addr_t k, fig_addr_t v,
+                            fig_addr_t log_decay, fig_addr_t beta,
+                            fig_addr_t query_start_loc, fig_addr_t cache_indices,
+                            fig_addr_t has_initial_state,
+                            fig_addr_t ssm_state, fig_addr_t out,
+                            uint32_t num_tokens, uint32_t batch_size,
+                            size_t op_sram_bytes) {
+  const size_t qk_bytes = checked_mul_sz(
+      checked_mul_sz(num_tokens, dcfg.num_k_heads, "delta_rule"),
+      checked_mul_sz(dcfg.head_k_dim, 2u, "delta_rule"), "delta_rule");
+  const size_t vo_bytes = checked_mul_sz(
+      checked_mul_sz(num_tokens, dcfg.num_v_heads, "delta_rule"),
+      checked_mul_sz(dcfg.head_v_dim, 2u, "delta_rule"), "delta_rule");
+  const size_t beta_bytes = checked_mul_sz(
+      checked_mul_sz(num_tokens, dcfg.num_v_heads, "delta_rule"), 4u, "delta_rule");
+  const size_t g_bytes = (dcfg.decay_mode == gaudirt::ops::DeltaDecayMode::PerKey)
+                             ? checked_mul_sz(beta_bytes, dcfg.head_k_dim, "delta_rule")
+                             : beta_bytes;
+  const size_t qsl_bytes = checked_mul_sz(static_cast<size_t>(batch_size) + 1u, 4u, "delta_rule");
+  const size_t idx_bytes = checked_mul_sz(batch_size, 4u, "delta_rule");
+  const size_t st_bytes = checked_mul_sz(
+      checked_mul_sz(dcfg.num_slots, dcfg.num_v_heads, "delta_rule"),
+      checked_mul_sz(checked_mul_sz(dcfg.head_v_dim, dcfg.head_k_dim, "delta_rule"),
+                     gaudirt::dtype_size(dcfg.state_dtype), "delta_rule"),
+      "delta_rule");
+  c.track_op_operands(
+      {{q, qk_bytes}, {k, qk_bytes}, {v, vo_bytes},
+       {log_decay, g_bytes}, {beta, beta_bytes},
+       {query_start_loc, qsl_bytes}, {cache_indices, idx_bytes}, {has_initial_state, idx_bytes}},
+      {{ssm_state, st_bytes}, {out, vo_bytes}},
+      op_sram_bytes);
+}
+
+}  // namespace
 
 int32_t fig_delta_rule_recurrent(fig_context_t* ctx,
                                  const fig_delta_rule_config_t* cfg,
@@ -254,9 +360,9 @@ int32_t fig_delta_rule_recurrent(fig_context_t* ctx,
         to_addr_ref(has_initial_state),
         to_addr_ref(ssm_state), to_addr_ref(out),
         num_tokens, batch_size);
-    c.track_op_operands(
-        {q, k, v, log_decay, beta, query_start_loc, cache_indices, has_initial_state},
-        {ssm_state, out});
+    track_delta_rule_spans(c, dcfg, q, k, v, log_decay, beta,
+                           query_start_loc, cache_indices, has_initial_state,
+                           ssm_state, out, num_tokens, batch_size, 0u);
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -297,10 +403,9 @@ int32_t fig_delta_rule_prefill_wy(fig_context_t* ctx,
         to_addr_ref(query_start_loc), to_addr_ref(cache_indices),
         to_addr_ref(has_initial_state),
         to_addr_ref(ssm_state), to_addr_ref(out));
-    c.track_op_operands(
-        {q, k, v, log_decay, beta, query_start_loc, cache_indices, has_initial_state},
-        {ssm_state, out},
-        plan.sram_workspace_bytes);
+    track_delta_rule_spans(c, dcfg, q, k, v, log_decay, beta,
+                           query_start_loc, cache_indices, has_initial_state,
+                           ssm_state, out, num_tokens, batch_size, plan.sram_workspace_bytes);
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -338,7 +443,10 @@ int32_t fig_rms_norm_gated(fig_context_t* ctx,
         to_addr_ref(x), to_addr_ref(gate), to_addr_ref(gamma), to_addr_ref(out),
         rows, cols, eps,
         sigmoid_gate == 1u, norm_before_gate == 1u, gamma_f32 == 1u);
-    c.track_op_operands({x, gate, gamma}, {out});
+
+    const size_t x_bytes = checked_mul_sz(checked_mul_sz(rows, cols, "rms_norm_gated"), 2u, "rms_norm_gated");
+    const size_t g_bytes = checked_mul_sz(cols, gamma_f32 == 1u ? 4u : 2u, "rms_norm_gated");
+    c.track_op_operands({{x, x_bytes}, {gate, x_bytes}, {gamma, g_bytes}}, {{out, x_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -368,7 +476,10 @@ int32_t fig_rms_norm(fig_context_t* ctx,
         c.stream, c.cache,
         to_addr_ref(x), to_addr_ref(gamma), to_addr_ref(out),
         rows, cols, eps, weight_offset);
-    c.track_op_operands({x, gamma}, {out});
+
+    const size_t x_bytes = checked_mul_sz(checked_mul_sz(rows, cols, "rms_norm"), 2u, "rms_norm");
+    const size_t g_bytes = checked_mul_sz(cols, 2u, "rms_norm");
+    c.track_op_operands({{x, x_bytes}, {gamma, g_bytes}}, {{out, x_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -395,7 +506,10 @@ int32_t fig_residual_add(fig_context_t* ctx,
         c.stream, c.cache,
         to_addr_ref(a), to_addr_ref(b), to_addr_ref(out),
         rows, cols, dt);
-    c.track_op_operands({a, b}, {out});
+
+    const size_t bytes = checked_mul_sz(
+        checked_mul_sz(rows, cols, "residual_add"), gaudirt::dtype_size(dt), "residual_add");
+    c.track_op_operands({{a, bytes}, {b, bytes}}, {{out, bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);

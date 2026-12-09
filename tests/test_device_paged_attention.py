@@ -860,8 +860,10 @@ def test_shared_context_borrow_and_composable_outer_graph_capture(gaudi_ctx: fig
         assert int(np.sum(graph_x1_u16 != eager_x1_u16)) == 0, "Eager vs Single-Graph bit mismatch on x1!"
 
         # 4. Hot-patch p_x -> x2 AND metadata-only update page table -> pages_2, replay SAME outer graph!
+        epoch_before = w.topology_epoch
         w.plan([0, seq_q], [0, 4], pages_2, [ps], h_q, h_kv, d, ps, causal=True, max_num_pages=num_pages)
         assert w.last_plan_reused_graph
+        assert w.topology_epoch == epoch_before
         fig.rms_norm(x2, gamma, x_norm, eps=1e-6)
         fig.gemm(x_norm, wq, q_buf, trans_b=True)
         w.run(q_buf.view(seq_q, h_q, d), (kc, vc), out=attn_out.view(seq_q, h_q, d))
@@ -873,13 +875,55 @@ def test_shared_context_borrow_and_composable_outer_graph_capture(gaudi_ctx: fig
         g.launch()
         graph_x2_u16 = y_graph.to_numpy_u16()
         assert int(np.sum(graph_x2_u16 != eager_x2_u16)) == 0, "Eager vs Single-Graph bit mismatch on x2+pages_2!"
+
+        # 4b. Structural plan() change (8 pages instead of 4 -> kv_len changed) MUST increment
+        #     topology_epoch and invalidate future launches of old outer graph `g` BEFORE submitting!
+        w.plan([0, seq_q], [0, 8], list(range(8)), [ps], h_q, h_kv, d, ps, causal=True, max_num_pages=num_pages)
+        assert not w.last_plan_reused_graph
+        assert w.topology_epoch == epoch_before + 1
+        sub_before_stale = gaudi_ctx.last_submit_seq
+        with pytest.raises(RuntimeError, match="topology changed"):
+            g.launch()
+        assert gaudi_ctx.last_submit_seq == sub_before_stale
         g.close()
+
+        # 4c. Recording a fresh outer graph, then closing wrapper & handing workspace to wrapper B,
+        #     MUST also invalidate old outer graph BEFORE submitting!
+        with gaudi_ctx.graph() as g_handoff:
+            w.record(q_buf.view(seq_q, h_q, d), (kc, vc), out=attn_out.view(seq_q, h_q, d))
+        w.end_forward()
+        w_other = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+        w_other.plan([0, seq_q], [0, 4], pages_1, [ps], h_q, h_kv, d, ps, causal=True, max_num_pages=num_pages)
+        with pytest.raises(RuntimeError, match="destroyed|released"):
+            g_handoff.launch()
+        g_handoff.close()
+        w_other.end_forward()
+        # Re-establish `w` for subsequent checks
+        w.plan([0, seq_q], [0, 4], pages_2, [ps], h_q, h_kv, d, ps, causal=True, max_num_pages=num_pages)
 
         # 5. Late-bound distinct-PatchParam alias rejection inside outer GaudiGraph + clean recovery!
         with gaudi_ctx.graph() as g_alias:
             pq = g_alias.param_addr(q_buf.view(seq_q, h_q, d))
             po = g_alias.param_addr(attn_out.view(seq_q, h_q, d))
             w.record(pq, (kc, vc), out=po)
+        # 5b. Zero-offset slice capacity guard (both Python & C++ native checked rebind) + prior binding preserved!
+        pq_zero_slice = pq.slice(0, (1, 1, 16), "bfloat16")  # 32 B slice at offset 0 of 64 KiB slot
+        small_buf = gaudi_ctx.empty((1, 1, 16), dtype="bfloat16")
+        assert pq_zero_slice.patch_offset == 0 and not pq_zero_slice.is_base
+        assert g_alias.slot_required_bytes(pq) == q_buf.nbytes
+        with pytest.raises(ValueError, match="root PatchParam"):
+            g_alias.set_addr(pq_zero_slice, small_buf)
+        with pytest.raises(ValueError, match="too small"):
+            g_alias.set_addr(pq, small_buf)
+        # Also verify raw C ABI `fig_graph_set_addr` enforces capacity directly on managed buffers!
+        rc_small = fig._capi.get_lib().fig_graph_set_addr(
+            g_alias._handle, pq._c_addr, small_buf.data_ptr()
+        )
+        assert rc_small == fig._capi.FIG_ERR_INVALID_ARG
+        # Original valid binding MUST still launch cleanly after failed rebind attempts!
+        g_alias.launch()
+        assert np.all(np.isfinite(attn_out.to_numpy_f32()))
+
         # Bind distinct PatchParams to the SAME buffer -> L0 alias guard MUST reject at launch()!
         g_alias.set_addr(po, q_buf.view(seq_q, h_q, d))
         with pytest.raises((ValueError, RuntimeError)):
@@ -891,6 +935,93 @@ def test_shared_context_borrow_and_composable_outer_graph_capture(gaudi_ctx: fig
         assert np.all(np.isfinite(got_rec))
         g_alias.close()
         w.end_forward()
+
+        # 5c. Cross-frontend native capture + sequential A/B launches with external owner pins!
+        #     Simulates a C++ frontend (e.g. torch-gaudirt) starting/ending capture on the shared
+        #     native handle while Python emits ops and binds/drops external objects mid-flight.
+        import ctypes
+        import weakref
+
+        lib = fig._capi.get_lib()
+        a_h = quantize_bf16_f32(np.full((8, 16), 1.5, dtype=np.float32))
+        b_h = quantize_bf16_f32(np.full((8, 16), -2.0, dtype=np.float32))
+        w_h = quantize_bf16_f32(np.eye(16, dtype=np.float32))
+        a_dev = gaudi_ctx.from_float32(a_h, dtype="bfloat16")
+        b_dev = gaudi_ctx.from_float32(b_h, dtype="bfloat16")
+        w_dev = gaudi_ctx.from_float32(w_h, dtype="bfloat16")
+        out_a = gaudi_ctx.empty((8, 16), dtype="bfloat16")
+        out_b = gaudi_ctx.empty((8, 16), dtype="bfloat16")
+
+        class ExtView:
+            def __init__(self, backing: fig.DeviceTensor):
+                self._backing = backing
+                self.shape = backing.shape
+                self.dtype = backing.dtype
+                self.device = backing.device
+
+            def data_ptr(self) -> int:
+                return self._backing.data_ptr()
+
+            def is_contiguous(self) -> bool:
+                return True
+
+        ext_w = ExtView(w_dev)
+        ext_a = ExtView(a_dev)
+        ext_b = ExtView(b_dev)
+        ref_w = weakref.ref(ext_w)
+        ref_a = weakref.ref(ext_a)
+        ref_b = weakref.ref(ext_b)
+
+        # Native C API starts capture directly (Python GaudiGraph.__enter__ NEVER called!)
+        fig._capi.check_status(lib.fig_capture_begin(gaudi_ctx.handle))
+        assert gaudi_ctx.is_capturing and gaudi_ctx.capture_id > 0
+        c_pa = fig._capi.FigAddr()
+        c_po = fig._capi.FigAddr()
+        fig._capi.check_status(lib.fig_capture_param_addr(gaudi_ctx.handle, 0, ctypes.byref(c_pa)))
+        fig._capi.check_status(lib.fig_capture_param_addr(gaudi_ctx.handle, 0, ctypes.byref(c_po)))
+        pa = fig.PatchParam(ctx_b, c_pa, shape=(8, 16), dtype="bfloat16", nbytes=256, is_root=True)
+        po = fig.PatchParam(ctx_b, c_po, shape=(8, 16), dtype="bfloat16", nbytes=256, is_root=True)
+        # Python emits op on borrowed ctx_b using external ext_w -> C++ pins ext_w to active capture!
+        fig.gemm(pa, ext_w, po, ctx=ctx_b)
+        c_graph = ctypes.c_void_p()
+        fig._capi.check_status(lib.fig_capture_end(gaudi_ctx.handle, ctypes.byref(c_graph)))
+        del ext_w
+        gc.collect()
+        assert ref_w() is not None, "External weight dropped while native-captured graph is live!"
+
+        # Wrap compiled native handle temporarily via checked rebind + consecutive launches A then B
+        g_nat = fig.GaudiGraph(gaudi_ctx)
+        g_nat._handle = c_graph
+        g_nat.set_addr(pa, ext_a)
+        g_nat.set_addr(po, out_a)
+        g_nat.launch(ctx=ctx_b)
+        g_nat.set_addr(pa, ext_b)
+        g_nat.set_addr(po, out_b)
+        g_nat.launch(ctx=ctx_b)
+        del ext_a
+        del ext_b
+        gc.collect()
+        assert_close_f64(out_a.to_numpy_f32(), a_h, atol=1e-2, label="cross-frontend launch A")
+        assert_close_f64(out_b.to_numpy_f32(), b_h, atol=1e-2, label="cross-frontend launch B")
+        g_nat.close()
+        gaudi_ctx.synchronize()
+        gc.collect()
+        assert ref_w() is None and ref_a() is None and ref_b() is None
+
+        # 5d. Composable append_paged_kv_cache_with_slots with PatchParam inside outer capture!
+        kc_p = gaudi_ctx.zeros((2, 16, h_kv, d), dtype="bfloat16")
+        vc_p = gaudi_ctx.zeros((2, 16, h_kv, d), dtype="bfloat16")
+        ks_p = gaudi_ctx.from_float32(np.full((4, h_kv, d), 3.25, dtype=np.float32), dtype="bfloat16")
+        vs_p = gaudi_ctx.from_float32(np.full((4, h_kv, d), -2.25, dtype=np.float32), dtype="bfloat16")
+        sl_p = gaudi_ctx.from_int32([16, 17, 18, 19])
+        with gaudi_ctx.graph() as g_app:
+            pk_s = g_app.param_addr(ks_p)
+            pv_s = g_app.param_addr(vs_p)
+            fig.append_paged_kv_cache_with_slots(pk_s, pv_s, sl_p, (kc_p, vc_p), kv_layout="NHD")
+        g_app.launch()
+        assert_close_f64(kc_p.to_numpy_f32()[1, :4], np.full((4, h_kv, d), 3.25), atol=1e-3, label="captured append K")
+        assert_close_f64(vc_p.to_numpy_f32()[1, :4], np.full((4, h_kv, d), -2.25), atol=1e-3, label="captured append V")
+        g_app.close()
 
         # 6. Multi-segment (16K, 3 segments) plan MUST raise NotImplementedError on record() and roll back!
         s16k, ps16 = 16384, 64

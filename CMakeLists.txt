@@ -38,7 +38,9 @@ if(FLASHINFER_GAUDI_BUILD_DEVICE)
 
   add_library(flashinfer_gaudi SHARED
     csrc/flashinfer_gaudi_plan.cpp
-    csrc/flashinfer_gaudi_device.cpp
+    csrc/flashinfer_gaudi_context.cpp
+    csrc/flashinfer_gaudi_paged.cpp
+    csrc/flashinfer_gaudi_graph.cpp
     csrc/flashinfer_gaudi_ops.cpp
   )
   target_compile_definitions(flashinfer_gaudi PRIVATE FLASHINFER_GAUDI_WITH_DEVICE=1)

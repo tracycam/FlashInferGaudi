@@ -21,6 +21,8 @@ from ._capi import (
 from .device import (
     DeviceBufferView,
     GaudiContext,
+    _shape_numel,
+    dtype_itemsize,
     dtype_to_fig_enum,
     extract_device_view,
     normalize_dtype,
@@ -89,26 +91,44 @@ def _resolve_operand(
     ctx: GaudiContext,
     *,
     allow_none: bool = False,
-) -> Tuple[FigAddr, Optional[Tuple[int, ...]], Optional[str], Any]:
-    """Resolve DeviceTensor / external Gaudi tensor / PatchParam into (FigAddr, shape, dtype, owner)."""
+) -> Tuple[FigAddr, Optional[Tuple[int, ...]], Optional[str], Optional[int], Any]:
+    """Resolve DeviceTensor / external Gaudi tensor / PatchParam into (FigAddr, shape, dtype, nbytes, owner)."""
     if obj is None:
         if not allow_none:
             raise ValueError(f"{name}: required device operand is None")
-        return FigAddr(addr=0, graph_id=0, patch_id=0, patch_offset=0), None, None, None
+        return FigAddr(addr=0, graph_id=0, patch_id=0, patch_offset=0), None, None, None, None
     if isinstance(obj, PatchParam):
         if not obj.ctx.same_context(ctx):
             raise ValueError(f"{name}: PatchParam belongs to a different native GaudiContext")
-        return obj._c_addr, obj.shape, obj.dtype, None
+        return obj._c_addr, obj.shape, obj.dtype, obj.nbytes, None
     v: DeviceBufferView = extract_device_view(obj, name, expected_ctx=ctx)
-    return FigAddr(addr=v.data_ptr, graph_id=0, patch_id=0, patch_offset=0), v.shape, v.dtype, v.owner
+    return FigAddr(addr=v.data_ptr, graph_id=0, patch_id=0, patch_offset=0), v.shape, v.dtype, v.nbytes, v.owner
 
 
-def _finish_op(ctx: GaudiContext, owners: Iterable[Any]) -> None:
-    active_cap = ctx._get_active_capture()
-    if active_cap is not None:
-        active_cap._record_fixed_owners(owners)
-    else:
-        ctx._retain_inflight(owners)
+def _check_tensor_meta(
+    op_name: str,
+    name: str,
+    shp: Optional[Tuple[int, ...]],
+    dt: Optional[str],
+    nbytes: Optional[int],
+    *,
+    expected_shape: Optional[Tuple[int, ...]] = None,
+    expected_dtype: Optional[str] = None,
+    expected_numel: Optional[int] = None,
+    min_bytes: Optional[int] = None,
+) -> None:
+    if expected_dtype is not None and dt is not None and dt != expected_dtype:
+        raise ValueError(f"{op_name}: {name} must have dtype {expected_dtype}, got {dt}")
+    if expected_shape is not None and shp is not None and shp != expected_shape:
+        raise ValueError(f"{op_name}: {name} must have shape {expected_shape}, got {shp}")
+    if expected_numel is not None and shp is not None and _shape_numel(shp) != expected_numel:
+        raise ValueError(
+            f"{op_name}: {name} shape {shp} has {_shape_numel(shp)} elements, expected {expected_numel}"
+        )
+    if min_bytes is not None and nbytes is not None and nbytes < min_bytes:
+        raise ValueError(
+            f"{op_name}: {name} buffer too small ({nbytes} < required {min_bytes} bytes)"
+        )
 
 
 def _parse_decay_mode(mode: str) -> int:
@@ -216,9 +236,9 @@ def gemm(
 ) -> Any:
     """Strided 2D / 3D Batched GEMM over Gaudi2 2xMME (Eager & Capture, supports lda/ldb/ldc)."""
     eff_ctx = _infer_ctx(ctx, (a, b, out), "gemm")
-    a_addr, a_shp, a_dt, a_own = _resolve_operand(a, "a", eff_ctx)
-    b_addr, b_shp, b_dt, b_own = _resolve_operand(b, "b", eff_ctx)
-    c_addr, c_shp, c_dt, c_own = _resolve_operand(out, "out", eff_ctx)
+    a_addr, a_shp, a_dt, a_nb, a_own = _resolve_operand(a, "a", eff_ctx)
+    b_addr, b_shp, b_dt, b_nb, b_own = _resolve_operand(b, "b", eff_ctx)
+    c_addr, c_shp, c_dt, c_nb, c_own = _resolve_operand(out, "out", eff_ctx)
 
     eff_dt_in = normalize_dtype(dtype_in) if dtype_in is not None else (a_dt or b_dt)
     eff_dt_out = normalize_dtype(dtype_out) if dtype_out is not None else c_dt
@@ -282,6 +302,23 @@ def gemm(
     if eff_m is None or eff_n is None or eff_k is None:
         raise ValueError("gemm: specify m, n, k when using unshaped PatchParams")
 
+    # Byte-capacity guards for known operands (exact strided span)
+    in_eb = dtype_itemsize(eff_dt_in)
+    out_eb = dtype_itemsize(eff_dt_out)
+
+    def _span(rows_v: int, fcd_v: int, ld_v: int, st_v: int, eb: int) -> int:
+        eld = fcd_v if ld_v == 0 else ld_v
+        est = rows_v * eld if st_v < 0 else st_v
+        return ((eff_batch - 1) * est + (rows_v - 1) * eld + fcd_v) * eb
+
+    if eff_m > 0 and eff_n > 0 and eff_k > 0 and eff_batch > 0:
+        _check_tensor_meta("gemm", "a", None, None, a_nb, min_bytes=_span(eff_m, eff_k, lda, stride_a, in_eb))
+        _check_tensor_meta(
+            "gemm", "b", None, None, b_nb,
+            min_bytes=_span(eff_n if trans_b else eff_k, eff_k if trans_b else eff_n, ldb, stride_b, in_eb),
+        )
+        _check_tensor_meta("gemm", "out", None, None, c_nb, min_bytes=_span(eff_m, eff_n, ldc, stride_c, out_eb))
+
     gp = FigGemmParams()
     gp.a = a_addr
     gp.b = b_addr
@@ -302,7 +339,7 @@ def gemm(
     gp.stride_c = int(stride_c)
 
     check_status(get_lib().fig_gemm(eff_ctx.handle, ctypes.byref(gp)))
-    _finish_op(eff_ctx, (a_own, b_own, c_own))
+    eff_ctx._pin_op_owners((a_own, b_own, c_own))
     return out
 
 
@@ -318,8 +355,13 @@ def edma_copy_2d(
 ) -> Any:
     """2D strided copy on Gaudi2 5xEDMA engines (Eager & Capture; supports fixed/PatchParam)."""
     eff_ctx = _infer_ctx(ctx, (dst, src), "edma_copy_2d")
-    dst_addr, _, _, dst_own = _resolve_operand(dst, "dst", eff_ctx)
-    src_addr, _, _, src_own = _resolve_operand(src, "src", eff_ctx)
+    dst_addr, _, _, dst_nb, dst_own = _resolve_operand(dst, "dst", eff_ctx)
+    src_addr, _, _, src_nb, src_own = _resolve_operand(src, "src", eff_ctx)
+    if rows > 0 and row_bytes > 0:
+        eff_ss = row_bytes if src_stride == 0 else src_stride
+        eff_ds = row_bytes if dst_stride == 0 else dst_stride
+        _check_tensor_meta("edma_copy_2d", "src", None, None, src_nb, min_bytes=(rows - 1) * eff_ss + row_bytes)
+        _check_tensor_meta("edma_copy_2d", "dst", None, None, dst_nb, min_bytes=(rows - 1) * eff_ds + row_bytes)
     check_status(
         get_lib().fig_edma_copy_2d(
             eff_ctx.handle,
@@ -331,7 +373,7 @@ def edma_copy_2d(
             ctypes.c_uint32(src_stride),
         )
     )
-    _finish_op(eff_ctx, (src_own, dst_own))
+    eff_ctx._pin_op_owners((src_own, dst_own))
     return dst
 
 
@@ -357,19 +399,20 @@ def causal_conv1d_prefill(
     ctx: Optional[GaudiContext] = None,
 ) -> Any:
     """True in-place variable-length Causal Conv1d prefill (Eager & Capture)."""
+    op = "causal_conv1d_prefill"
     eff_ctx = _infer_ctx(
         ctx,
         (x, weight, bias, conv_state, out, query_start_loc, cache_indices, has_initial_state),
-        "causal_conv1d_prefill",
+        op,
     )
-    x_addr, x_shp, _, x_own = _resolve_operand(x, "x", eff_ctx)
-    w_addr, w_shp, w_dt, w_own = _resolve_operand(weight, "weight", eff_ctx)
-    b_addr, _, _, b_own = _resolve_operand(bias, "bias", eff_ctx, allow_none=True)
-    qsl_addr, qsl_shp, _, qsl_own = _resolve_operand(query_start_loc, "query_start_loc", eff_ctx)
-    ci_addr, ci_shp, _, ci_own = _resolve_operand(cache_indices, "cache_indices", eff_ctx)
-    his_addr, _, _, his_own = _resolve_operand(has_initial_state, "has_initial_state", eff_ctx)
-    st_addr, st_shp, _, st_own = _resolve_operand(conv_state, "conv_state", eff_ctx)
-    o_addr, _, _, o_own = _resolve_operand(out, "out", eff_ctx)
+    x_addr, x_shp, x_dt, x_nb, x_own = _resolve_operand(x, "x", eff_ctx)
+    w_addr, w_shp, w_dt, w_nb, w_own = _resolve_operand(weight, "weight", eff_ctx)
+    b_addr, b_shp, b_dt, b_nb, b_own = _resolve_operand(bias, "bias", eff_ctx, allow_none=True)
+    qsl_addr, qsl_shp, qsl_dt, qsl_nb, qsl_own = _resolve_operand(query_start_loc, "query_start_loc", eff_ctx)
+    ci_addr, ci_shp, ci_dt, ci_nb, ci_own = _resolve_operand(cache_indices, "cache_indices", eff_ctx)
+    his_addr, his_shp, his_dt, his_nb, his_own = _resolve_operand(has_initial_state, "has_initial_state", eff_ctx)
+    st_addr, st_shp, st_dt, st_nb, st_own = _resolve_operand(conv_state, "conv_state", eff_ctx)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
 
     eff_num_tokens = num_tokens if num_tokens is not None else (x_shp[0] if x_shp and len(x_shp) == 2 else None)
     eff_dim = dim if dim is not None else (
@@ -385,8 +428,20 @@ def causal_conv1d_prefill(
 
     if None in (eff_num_tokens, eff_dim, eff_width, eff_num_slots, eff_state_len, eff_batch, eff_wdt):
         raise ValueError(
-            "causal_conv1d_prefill: missing shape/dtype metadata; pass explicit dimensions for unshaped PatchParams"
+            f"{op}: missing shape/dtype metadata; pass explicit dimensions for unshaped PatchParams"
         )
+    if eff_wdt not in ("bfloat16", "float32"):
+        raise ValueError(f"{op}: weight_dtype must be bfloat16 or float32, got {eff_wdt}")
+
+    _check_tensor_meta(op, "x", x_shp, x_dt, x_nb, expected_shape=(eff_num_tokens, eff_dim), expected_dtype="bfloat16")
+    _check_tensor_meta(op, "weight", w_shp, w_dt, w_nb, expected_shape=(eff_width, eff_dim), expected_dtype=eff_wdt)
+    if bias is not None:
+        _check_tensor_meta(op, "bias", b_shp, b_dt, b_nb, expected_shape=(eff_dim,), expected_dtype=eff_wdt)
+    _check_tensor_meta(op, "query_start_loc", qsl_shp, qsl_dt, qsl_nb, expected_shape=(eff_batch + 1,), expected_dtype="int32")
+    _check_tensor_meta(op, "cache_indices", ci_shp, ci_dt, ci_nb, expected_shape=(eff_batch,), expected_dtype="int32")
+    _check_tensor_meta(op, "has_initial_state", his_shp, his_dt, his_nb, expected_shape=(eff_batch,), expected_dtype="int32")
+    _check_tensor_meta(op, "conv_state", st_shp, st_dt, st_nb, expected_shape=(eff_num_slots, eff_state_len, eff_dim), expected_dtype="bfloat16")
+    _check_tensor_meta(op, "out", o_shp, o_dt, o_nb, expected_shape=(eff_num_tokens, eff_dim), expected_dtype="bfloat16")
 
     cfg = FigCausalConv1dConfig()
     cfg.dim = int(eff_dim)
@@ -413,7 +468,7 @@ def causal_conv1d_prefill(
             ctypes.c_uint32(eff_batch),
         )
     )
-    _finish_op(eff_ctx, (x_own, w_own, b_own, qsl_own, ci_own, his_own, st_own, o_own))
+    eff_ctx._pin_op_owners((x_own, w_own, b_own, qsl_own, ci_own, his_own, st_own, o_own))
     return out
 
 
@@ -436,17 +491,18 @@ def causal_conv1d_update(
     ctx: Optional[GaudiContext] = None,
 ) -> Any:
     """True in-place single-step decode Causal Conv1d update (Eager & Capture)."""
+    op = "causal_conv1d_update"
     eff_ctx = _infer_ctx(
         ctx,
         (x, weight, bias, conv_state, out, state_indices),
-        "causal_conv1d_update",
+        op,
     )
-    x_addr, x_shp, _, x_own = _resolve_operand(x, "x", eff_ctx)
-    w_addr, w_shp, w_dt, w_own = _resolve_operand(weight, "weight", eff_ctx)
-    b_addr, _, _, b_own = _resolve_operand(bias, "bias", eff_ctx, allow_none=True)
-    si_addr, si_shp, _, si_own = _resolve_operand(state_indices, "state_indices", eff_ctx)
-    st_addr, st_shp, _, st_own = _resolve_operand(conv_state, "conv_state", eff_ctx)
-    o_addr, _, _, o_own = _resolve_operand(out, "out", eff_ctx)
+    x_addr, x_shp, x_dt, x_nb, x_own = _resolve_operand(x, "x", eff_ctx)
+    w_addr, w_shp, w_dt, w_nb, w_own = _resolve_operand(weight, "weight", eff_ctx)
+    b_addr, b_shp, b_dt, b_nb, b_own = _resolve_operand(bias, "bias", eff_ctx, allow_none=True)
+    si_addr, si_shp, si_dt, si_nb, si_own = _resolve_operand(state_indices, "state_indices", eff_ctx)
+    st_addr, st_shp, st_dt, st_nb, st_own = _resolve_operand(conv_state, "conv_state", eff_ctx)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
 
     eff_batch = batch_size if batch_size is not None else (
         x_shp[0] if x_shp and len(x_shp) == 2 else (si_shp[0] if si_shp and len(si_shp) == 1 else None)
@@ -461,8 +517,18 @@ def causal_conv1d_update(
 
     if None in (eff_batch, eff_dim, eff_width, eff_num_slots, eff_state_len, eff_wdt):
         raise ValueError(
-            "causal_conv1d_update: missing shape/dtype metadata; pass explicit dimensions for unshaped PatchParams"
+            f"{op}: missing shape/dtype metadata; pass explicit dimensions for unshaped PatchParams"
         )
+    if eff_wdt not in ("bfloat16", "float32"):
+        raise ValueError(f"{op}: weight_dtype must be bfloat16 or float32, got {eff_wdt}")
+
+    _check_tensor_meta(op, "x", x_shp, x_dt, x_nb, expected_shape=(eff_batch, eff_dim), expected_dtype="bfloat16")
+    _check_tensor_meta(op, "weight", w_shp, w_dt, w_nb, expected_shape=(eff_width, eff_dim), expected_dtype=eff_wdt)
+    if bias is not None:
+        _check_tensor_meta(op, "bias", b_shp, b_dt, b_nb, expected_shape=(eff_dim,), expected_dtype=eff_wdt)
+    _check_tensor_meta(op, "state_indices", si_shp, si_dt, si_nb, expected_shape=(eff_batch,), expected_dtype="int32")
+    _check_tensor_meta(op, "conv_state", st_shp, st_dt, st_nb, expected_shape=(eff_num_slots, eff_state_len, eff_dim), expected_dtype="bfloat16")
+    _check_tensor_meta(op, "out", o_shp, o_dt, o_nb, expected_shape=(eff_batch, eff_dim), expected_dtype="bfloat16")
 
     cfg = FigCausalConv1dConfig()
     cfg.dim = int(eff_dim)
@@ -486,7 +552,7 @@ def causal_conv1d_update(
             ctypes.c_uint32(eff_batch),
         )
     )
-    _finish_op(eff_ctx, (x_own, w_own, b_own, si_own, st_own, o_own))
+    eff_ctx._pin_op_owners((x_own, w_own, b_own, si_own, st_own, o_own))
     return out
 
 
@@ -504,27 +570,50 @@ def delta_rule_prepare_gates(
     param_dtype: Any = None,
     ctx: Optional[GaudiContext] = None,
 ) -> Tuple[Any, Any]:
-    """Fused 0-LUT GDN gate preparation: log_decay = -exp(a_log)*softplus(a_raw+dt_bias), beta = sigmoid(b_raw)."""
+    """Fused 0-LUT GDN gate preparation: log_decay = -exp(a_log)*softplus(a_raw+dt_bias), beta = sigmoid(b_raw).
+
+    Outputs `out_log_decay` and `out_beta` are always FP32 `[num_tokens, num_v_heads]`.
+    """
+    op = "delta_rule_prepare_gates"
     eff_ctx = _infer_ctx(
         ctx,
         (a_raw, b_raw, a_log, dt_bias, out_log_decay, out_beta),
-        "delta_rule_prepare_gates",
+        op,
     )
-    ar_addr, ar_shp, ar_dt, ar_own = _resolve_operand(a_raw, "a_raw", eff_ctx)
-    br_addr, _, _, br_own = _resolve_operand(b_raw, "b_raw", eff_ctx)
-    al_addr, al_shp, al_dt, al_own = _resolve_operand(a_log, "a_log", eff_ctx)
-    dt_addr, _, _, dt_own = _resolve_operand(dt_bias, "dt_bias", eff_ctx)
-    g_addr, _, _, g_own = _resolve_operand(out_log_decay, "out_log_decay", eff_ctx)
-    be_addr, _, _, be_own = _resolve_operand(out_beta, "out_beta", eff_ctx)
+    ar_addr, ar_shp, ar_dt, ar_nb, ar_own = _resolve_operand(a_raw, "a_raw", eff_ctx)
+    br_addr, br_shp, br_dt, br_nb, br_own = _resolve_operand(b_raw, "b_raw", eff_ctx)
+    al_addr, al_shp, al_dt, al_nb, al_own = _resolve_operand(a_log, "a_log", eff_ctx)
+    dt_addr, dt_shp, dt_dt, dt_nb, dt_own = _resolve_operand(dt_bias, "dt_bias", eff_ctx)
+    g_addr, g_shp, g_dt, g_nb, g_own = _resolve_operand(out_log_decay, "out_log_decay", eff_ctx)
+    be_addr, be_shp, be_dt, be_nb, be_own = _resolve_operand(out_beta, "out_beta", eff_ctx)
 
-    eff_t = num_tokens if num_tokens is not None else (ar_shp[0] if ar_shp and len(ar_shp) == 2 else None)
-    eff_hv = num_v_heads if num_v_heads is not None else (
-        ar_shp[1] if ar_shp and len(ar_shp) == 2 else (al_shp[0] if al_shp and len(al_shp) == 1 else None)
+    eff_t = num_tokens if num_tokens is not None else (
+        ar_shp[0] if ar_shp and len(ar_shp) == 2 else (br_shp[0] if br_shp and len(br_shp) == 2 else None)
     )
-    eff_rdt = normalize_dtype(raw_dtype) if raw_dtype is not None else ar_dt
-    eff_pdt = normalize_dtype(param_dtype) if param_dtype is not None else al_dt
+    eff_hv = num_v_heads if num_v_heads is not None else (
+        ar_shp[1] if ar_shp and len(ar_shp) == 2 else (
+            al_shp[0] if al_shp and len(al_shp) == 1 else (dt_shp[0] if dt_shp and len(dt_shp) == 1 else None)
+        )
+    )
+    eff_rdt = normalize_dtype(raw_dtype) if raw_dtype is not None else (ar_dt or br_dt)
+    eff_pdt = normalize_dtype(param_dtype) if param_dtype is not None else (al_dt or dt_dt)
     if None in (eff_t, eff_hv, eff_rdt, eff_pdt):
-        raise ValueError("delta_rule_prepare_gates: missing shape/dtype metadata")
+        raise ValueError(f"{op}: missing shape/dtype metadata")
+    if eff_rdt not in ("float32", "bfloat16"):
+        raise ValueError(f"{op}: raw_dtype must be float32 or bfloat16, got {eff_rdt}")
+    if eff_pdt not in ("bfloat16", "float32"):
+        raise ValueError(f"{op}: param_dtype must be bfloat16 or float32, got {eff_pdt}")
+
+    out_bytes = eff_t * eff_hv * 4
+    raw_bytes = eff_t * eff_hv * dtype_itemsize(eff_rdt)
+    param_bytes = eff_hv * dtype_itemsize(eff_pdt)
+
+    _check_tensor_meta(op, "a_raw", ar_shp, ar_dt, ar_nb, expected_shape=(eff_t, eff_hv), expected_dtype=eff_rdt, min_bytes=raw_bytes)
+    _check_tensor_meta(op, "b_raw", br_shp, br_dt, br_nb, expected_shape=(eff_t, eff_hv), expected_dtype=eff_rdt, min_bytes=raw_bytes)
+    _check_tensor_meta(op, "a_log", al_shp, al_dt, al_nb, expected_shape=(eff_hv,), expected_dtype=eff_pdt, min_bytes=param_bytes)
+    _check_tensor_meta(op, "dt_bias", dt_shp, dt_dt, dt_nb, expected_shape=(eff_hv,), expected_dtype=eff_pdt, min_bytes=param_bytes)
+    _check_tensor_meta(op, "out_log_decay", g_shp, g_dt, g_nb, expected_shape=(eff_t, eff_hv), expected_dtype="float32", min_bytes=out_bytes)
+    _check_tensor_meta(op, "out_beta", be_shp, be_dt, be_nb, expected_shape=(eff_t, eff_hv), expected_dtype="float32", min_bytes=out_bytes)
 
     check_status(
         get_lib().fig_delta_rule_prepare_gates(
@@ -541,7 +630,7 @@ def delta_rule_prepare_gates(
             ctypes.c_uint32(dtype_to_fig_enum(eff_pdt)),
         )
     )
-    _finish_op(eff_ctx, (ar_own, br_own, al_own, dt_own, g_own, be_own))
+    eff_ctx._pin_op_owners((ar_own, br_own, al_own, dt_own, g_own, be_own))
     return out_log_decay, out_beta
 
 
@@ -577,16 +666,16 @@ def _delta_rule_impl(
         (q, k, v, log_decay, beta, query_start_loc, cache_indices, has_initial_state, ssm_state, out),
         fn_name,
     )
-    q_addr, q_shp, _, q_own = _resolve_operand(q, "q", eff_ctx)
-    k_addr, _, _, k_own = _resolve_operand(k, "k", eff_ctx)
-    v_addr, v_shp, _, v_own = _resolve_operand(v, "v", eff_ctx)
-    g_addr, _, _, g_own = _resolve_operand(log_decay, "log_decay", eff_ctx)
-    b_addr, _, _, b_own = _resolve_operand(beta, "beta", eff_ctx)
-    qsl_addr, qsl_shp, _, qsl_own = _resolve_operand(query_start_loc, "query_start_loc", eff_ctx)
-    ci_addr, ci_shp, _, ci_own = _resolve_operand(cache_indices, "cache_indices", eff_ctx)
-    his_addr, _, _, his_own = _resolve_operand(has_initial_state, "has_initial_state", eff_ctx)
-    st_addr, st_shp, st_dt, st_own = _resolve_operand(ssm_state, "ssm_state", eff_ctx)
-    o_addr, _, _, o_own = _resolve_operand(out, "out", eff_ctx)
+    q_addr, q_shp, q_dt, q_nb, q_own = _resolve_operand(q, "q", eff_ctx)
+    k_addr, k_shp, k_dt, k_nb, k_own = _resolve_operand(k, "k", eff_ctx)
+    v_addr, v_shp, v_dt, v_nb, v_own = _resolve_operand(v, "v", eff_ctx)
+    g_addr, g_shp, g_dt, g_nb, g_own = _resolve_operand(log_decay, "log_decay", eff_ctx)
+    b_addr, b_shp, b_dt, b_nb, b_own = _resolve_operand(beta, "beta", eff_ctx)
+    qsl_addr, qsl_shp, qsl_dt, qsl_nb, qsl_own = _resolve_operand(query_start_loc, "query_start_loc", eff_ctx)
+    ci_addr, ci_shp, ci_dt, ci_nb, ci_own = _resolve_operand(cache_indices, "cache_indices", eff_ctx)
+    his_addr, his_shp, his_dt, his_nb, his_own = _resolve_operand(has_initial_state, "has_initial_state", eff_ctx)
+    st_addr, st_shp, st_dt, st_nb, st_own = _resolve_operand(ssm_state, "ssm_state", eff_ctx)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
 
     eff_t = num_tokens if num_tokens is not None else (q_shp[0] if q_shp and len(q_shp) == 3 else None)
     eff_hk = num_k_heads if num_k_heads is not None else (q_shp[1] if q_shp and len(q_shp) == 3 else None)
@@ -601,6 +690,20 @@ def _delta_rule_impl(
 
     if None in (eff_t, eff_hk, eff_kd, eff_hv, eff_vd, eff_slots, eff_batch, eff_sdt):
         raise ValueError(f"{fn_name}: missing shape/dtype metadata")
+
+    mode_enum = _parse_decay_mode(decay_mode)
+    exp_g_shp = (eff_t, eff_hv, eff_kd) if mode_enum == FIG_DELTA_DECAY_PER_KEY else (eff_t, eff_hv)
+
+    _check_tensor_meta(fn_name, "q", q_shp, q_dt, q_nb, expected_shape=(eff_t, eff_hk, eff_kd), expected_dtype="bfloat16")
+    _check_tensor_meta(fn_name, "k", k_shp, k_dt, k_nb, expected_shape=(eff_t, eff_hk, eff_kd), expected_dtype="bfloat16")
+    _check_tensor_meta(fn_name, "v", v_shp, v_dt, v_nb, expected_shape=(eff_t, eff_hv, eff_vd), expected_dtype="bfloat16")
+    _check_tensor_meta(fn_name, "log_decay", g_shp, g_dt, g_nb, expected_shape=exp_g_shp, expected_dtype="float32")
+    _check_tensor_meta(fn_name, "beta", b_shp, b_dt, b_nb, expected_shape=(eff_t, eff_hv), expected_dtype="float32")
+    _check_tensor_meta(fn_name, "query_start_loc", qsl_shp, qsl_dt, qsl_nb, expected_shape=(eff_batch + 1,), expected_dtype="int32")
+    _check_tensor_meta(fn_name, "cache_indices", ci_shp, ci_dt, ci_nb, expected_shape=(eff_batch,), expected_dtype="int32")
+    _check_tensor_meta(fn_name, "has_initial_state", his_shp, his_dt, his_nb, expected_shape=(eff_batch,), expected_dtype="int32")
+    _check_tensor_meta(fn_name, "ssm_state", st_shp, st_dt, st_nb, expected_shape=(eff_slots, eff_hv, eff_vd, eff_kd), expected_dtype=eff_sdt)
+    _check_tensor_meta(fn_name, "out", o_shp, o_dt, o_nb, expected_shape=(eff_t, eff_hv, eff_vd), expected_dtype="bfloat16")
 
     cfg = _build_delta_rule_config(
         num_k_heads=eff_hk,
@@ -633,7 +736,7 @@ def _delta_rule_impl(
             ctypes.c_uint32(eff_batch),
         )
     )
-    _finish_op(eff_ctx, (q_own, k_own, v_own, g_own, b_own, qsl_own, ci_own, his_own, st_own, o_own))
+    eff_ctx._pin_op_owners((q_own, k_own, v_own, g_own, b_own, qsl_own, ci_own, his_own, st_own, o_own))
     return out
 
 
@@ -725,11 +828,12 @@ def rms_norm_gated(
     ctx: Optional[GaudiContext] = None,
 ) -> Any:
     """BF16 Gated RMSNorm (SiLU or Sigmoid gate, norm_before_gate, BF16 or FP32 gamma; Eager & Capture)."""
-    eff_ctx = _infer_ctx(ctx, (x, gate, gamma, out), "rms_norm_gated")
-    x_addr, x_shp, _, x_own = _resolve_operand(x, "x", eff_ctx)
-    g_addr, _, _, g_own = _resolve_operand(gate, "gate", eff_ctx)
-    gm_addr, gm_shp, gm_dt, gm_own = _resolve_operand(gamma, "gamma", eff_ctx)
-    o_addr, _, _, o_own = _resolve_operand(out, "out", eff_ctx)
+    op = "rms_norm_gated"
+    eff_ctx = _infer_ctx(ctx, (x, gate, gamma, out), op)
+    x_addr, x_shp, x_dt, x_nb, x_own = _resolve_operand(x, "x", eff_ctx)
+    g_addr, g_shp, g_dt, g_nb, g_own = _resolve_operand(gate, "gate", eff_ctx)
+    gm_addr, gm_shp, gm_dt, gm_nb, gm_own = _resolve_operand(gamma, "gamma", eff_ctx)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
 
     eff_cols = cols if cols is not None else (
         gm_shp[-1] if gm_shp else (x_shp[-1] if x_shp else None)
@@ -737,17 +841,22 @@ def rms_norm_gated(
     if rows is not None:
         eff_rows = rows
     elif x_shp is not None and eff_cols is not None:
-        total = 1
-        for d in x_shp:
-            total *= d
+        total = _shape_numel(x_shp)
         if total % eff_cols != 0:
-            raise ValueError(f"rms_norm_gated: x shape {x_shp} not divisible by cols={eff_cols}")
+            raise ValueError(f"{op}: x shape {x_shp} not divisible by cols={eff_cols}")
         eff_rows = total // eff_cols
     else:
         eff_rows = None
     eff_gf32 = gamma_f32 if gamma_f32 is not None else (gm_dt == "float32" if gm_dt is not None else False)
     if eff_rows is None or eff_cols is None:
-        raise ValueError("rms_norm_gated: specify rows/cols for unshaped PatchParams")
+        raise ValueError(f"{op}: specify rows/cols for unshaped PatchParams")
+
+    exp_numel = eff_rows * eff_cols
+    exp_g_dt = "float32" if eff_gf32 else "bfloat16"
+    _check_tensor_meta(op, "x", x_shp, x_dt, x_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
+    _check_tensor_meta(op, "gate", g_shp, g_dt, g_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
+    _check_tensor_meta(op, "gamma", gm_shp, gm_dt, gm_nb, expected_dtype=exp_g_dt, expected_numel=eff_cols)
+    _check_tensor_meta(op, "out", o_shp, o_dt, o_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
 
     check_status(
         get_lib().fig_rms_norm_gated(
@@ -764,7 +873,7 @@ def rms_norm_gated(
             ctypes.c_uint32(1 if eff_gf32 else 0),
         )
     )
-    _finish_op(eff_ctx, (x_own, g_own, gm_own, o_own))
+    eff_ctx._pin_op_owners((x_own, g_own, gm_own, o_own))
     return out
 
 
@@ -780,10 +889,11 @@ def rms_norm(
     ctx: Optional[GaudiContext] = None,
 ) -> Any:
     """BF16 RMSNorm (Eager & Capture)."""
-    eff_ctx = _infer_ctx(ctx, (x, gamma, out), "rms_norm")
-    x_addr, x_shp, _, x_own = _resolve_operand(x, "x", eff_ctx)
-    gm_addr, gm_shp, _, gm_own = _resolve_operand(gamma, "gamma", eff_ctx)
-    o_addr, _, _, o_own = _resolve_operand(out, "out", eff_ctx)
+    op = "rms_norm"
+    eff_ctx = _infer_ctx(ctx, (x, gamma, out), op)
+    x_addr, x_shp, x_dt, x_nb, x_own = _resolve_operand(x, "x", eff_ctx)
+    gm_addr, gm_shp, gm_dt, gm_nb, gm_own = _resolve_operand(gamma, "gamma", eff_ctx)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
 
     eff_cols = cols if cols is not None else (
         gm_shp[-1] if gm_shp else (x_shp[-1] if x_shp else None)
@@ -791,16 +901,19 @@ def rms_norm(
     if rows is not None:
         eff_rows = rows
     elif x_shp is not None and eff_cols is not None:
-        total = 1
-        for d in x_shp:
-            total *= d
+        total = _shape_numel(x_shp)
         if total % eff_cols != 0:
-            raise ValueError(f"rms_norm: x shape {x_shp} not divisible by cols={eff_cols}")
+            raise ValueError(f"{op}: x shape {x_shp} not divisible by cols={eff_cols}")
         eff_rows = total // eff_cols
     else:
         eff_rows = None
     if eff_rows is None or eff_cols is None:
-        raise ValueError("rms_norm: specify rows/cols for unshaped PatchParams")
+        raise ValueError(f"{op}: specify rows/cols for unshaped PatchParams")
+
+    exp_numel = eff_rows * eff_cols
+    _check_tensor_meta(op, "x", x_shp, x_dt, x_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
+    _check_tensor_meta(op, "gamma", gm_shp, gm_dt, gm_nb, expected_dtype="bfloat16", expected_numel=eff_cols)
+    _check_tensor_meta(op, "out", o_shp, o_dt, o_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
 
     check_status(
         get_lib().fig_rms_norm(
@@ -814,7 +927,7 @@ def rms_norm(
             ctypes.c_float(weight_offset),
         )
     )
-    _finish_op(eff_ctx, (x_own, gm_own, o_own))
+    eff_ctx._pin_op_owners((x_own, gm_own, o_own))
     return out
 
 
@@ -829,24 +942,30 @@ def residual_add(
     ctx: Optional[GaudiContext] = None,
 ) -> Any:
     """Elementwise residual add out = a + b (BF16 or FP32; Eager & Capture)."""
-    eff_ctx = _infer_ctx(ctx, (a, b, out), "residual_add")
-    a_addr, a_shp, a_dt, a_own = _resolve_operand(a, "a", eff_ctx)
-    b_addr, _, _, b_own = _resolve_operand(b, "b", eff_ctx)
-    o_addr, _, o_dt, o_own = _resolve_operand(out, "out", eff_ctx)
+    op = "residual_add"
+    eff_ctx = _infer_ctx(ctx, (a, b, out), op)
+    a_addr, a_shp, a_dt, a_nb, a_own = _resolve_operand(a, "a", eff_ctx)
+    b_addr, b_shp, b_dt, b_nb, b_own = _resolve_operand(b, "b", eff_ctx)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
 
-    eff_dt = normalize_dtype(dtype) if dtype is not None else (a_dt or o_dt)
+    eff_dt = normalize_dtype(dtype) if dtype is not None else (a_dt or b_dt or o_dt)
     eff_cols = cols if cols is not None else (a_shp[-1] if a_shp else None)
     if rows is not None:
         eff_rows = rows
     elif a_shp is not None and eff_cols is not None:
-        total = 1
-        for d in a_shp:
-            total *= d
+        total = _shape_numel(a_shp)
+        if total % eff_cols != 0:
+            raise ValueError(f"{op}: a shape {a_shp} not divisible by cols={eff_cols}")
         eff_rows = total // eff_cols
     else:
         eff_rows = None
     if None in (eff_rows, eff_cols, eff_dt):
-        raise ValueError("residual_add: specify rows, cols, dtype for unshaped PatchParams")
+        raise ValueError(f"{op}: specify rows, cols, dtype for unshaped PatchParams")
+
+    exp_numel = eff_rows * eff_cols
+    _check_tensor_meta(op, "a", a_shp, a_dt, a_nb, expected_dtype=eff_dt, expected_numel=exp_numel)
+    _check_tensor_meta(op, "b", b_shp, b_dt, b_nb, expected_dtype=eff_dt, expected_numel=exp_numel)
+    _check_tensor_meta(op, "out", o_shp, o_dt, o_nb, expected_dtype=eff_dt, expected_numel=exp_numel)
 
     check_status(
         get_lib().fig_residual_add(
@@ -859,5 +978,5 @@ def residual_add(
             ctypes.c_uint32(dtype_to_fig_enum(eff_dt)),
         )
     )
-    _finish_op(eff_ctx, (a_own, b_own, o_own))
+    eff_ctx._pin_op_owners((a_own, b_own, o_own))
     return out

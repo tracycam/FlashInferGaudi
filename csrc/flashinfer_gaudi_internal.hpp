@@ -66,6 +66,20 @@ inline bool intervals_overlap_u64(uint64_t a0, size_t a_len,
   return a0 < b_end && b0 < a_end;
 }
 
+inline size_t checked_mul_sz(size_t a, size_t b, const char* what) {
+  if (a != 0u && b > std::numeric_limits<size_t>::max() / a) {
+    throw std::invalid_argument(std::string(what) + ": byte size overflow");
+  }
+  return a * b;
+}
+
+inline size_t checked_add_sz(size_t a, size_t b, const char* what) {
+  if (a > std::numeric_limits<size_t>::max() - b) {
+    throw std::invalid_argument(std::string(what) + ": byte size overflow");
+  }
+  return a + b;
+}
+
 inline gaudirt::AddrRef to_addr_ref(const fig_addr_t& a) noexcept {
   if (a.patch_id != 0u) {
     return gaudirt::AddrRef(a.addr, a.graph_id, a.patch_id, a.patch_offset);
@@ -79,6 +93,42 @@ inline void require_eager_fixed(const fig_addr_t& a, const char* op_name) {
         std::string(op_name) + ": PatchParam cannot be used outside active capture");
   }
 }
+
+struct OperandSpan {
+  fig_addr_t addr{};
+  size_t bytes = 0;
+};
+
+struct ExternalPin {
+  void* opaque = nullptr;
+  fig_release_fn_t release_fn = nullptr;
+
+  ExternalPin(void* opq, fig_release_fn_t fn) noexcept
+      : opaque(opq), release_fn(fn) {}
+  ExternalPin(const ExternalPin&) = delete;
+  ExternalPin& operator=(const ExternalPin&) = delete;
+
+  ~ExternalPin() noexcept {
+    if (release_fn) {
+      try {
+        release_fn(opaque);
+      } catch (...) {
+      }
+    }
+  }
+};
+
+struct PlanLease {
+  std::atomic<uint64_t> topology_epoch{1ull};
+  std::atomic<bool> alive{true};
+  uint64_t workspace_addr = 0;
+  size_t workspace_bytes = 0;
+};
+
+struct RecordedPlanDep {
+  std::weak_ptr<PlanLease> lease;
+  uint64_t expected_epoch = 0;
+};
 
 struct FigContextImpl;
 
@@ -114,31 +164,43 @@ struct InflightSubmission {
   uint64_t seq = 0;
   gaudirt::Event ev;
   std::vector<std::shared_ptr<FigBufferImpl>> keep_buffers;
+  std::vector<std::shared_ptr<ExternalPin>> keep_externals;
   std::vector<gaudirt::Buffer> temp_buffers;
 };
 
 struct TrackedPatchSlot {
   gaudirt::PatchSlot slot{};
   uint64_t current_addr = 0;
+  size_t bound_bytes = 0;         // Explicit caller buffer_bytes (0 = unknown/check managed buf)
+  size_t min_required_bytes = 0;  // Max(patch_offset + op_bytes) across all ops using this slot
   std::shared_ptr<FigBufferImpl> bound_buf;
+  std::shared_ptr<ExternalPin> bound_ext;
   bool is_write = false;
+  bool touched = false;
 };
 
 struct ActiveCaptureState {
-  bool active = false;
+  uint64_t capture_id = 0;
   size_t peak_sram_bytes = 0;
   std::vector<std::shared_ptr<FigBufferImpl>> fixed_read_bufs;
   std::vector<std::shared_ptr<FigBufferImpl>> fixed_write_bufs;
+  std::vector<std::shared_ptr<ExternalPin>> fixed_exts;
+  std::vector<RecordedPlanDep> recorded_plans;
   std::unordered_map<uint32_t, TrackedPatchSlot> patches;
 
   void reset() noexcept {
-    active = false;
+    capture_id = 0;
     peak_sram_bytes = 0;
     fixed_read_bufs.clear();
     fixed_write_bufs.clear();
+    fixed_exts.clear();
+    recorded_plans.clear();
     patches.clear();
   }
 };
+
+void push_unique_buf(std::vector<std::shared_ptr<FigBufferImpl>>& dst,
+                     std::shared_ptr<FigBufferImpl> sp);
 
 struct FigContextImpl {
   uint64_t context_id = 0;
@@ -158,10 +220,10 @@ struct FigContextImpl {
   // Exclusive workspace intervals owned by live compiled plans.
   std::vector<ActiveWorkspaceClaim> active_ws_claims;
 
-  // Active outer single-graph capture metadata.
+  // Active outer single-graph capture metadata (single source of truth across all frontends).
   ActiveCaptureState capture;
 
-  // FIFO queue of in-flight async Compute submissions retaining touched device storage.
+  // FIFO queue of in-flight async Compute submissions retaining touched device/external storage.
   std::deque<InflightSubmission> inflight;
   uint64_t submit_seq = 0;
   uint64_t completed_seq = 0;
@@ -188,10 +250,11 @@ struct FigContextImpl {
   gaudirt::Event record_graph_submission(
       const std::vector<std::shared_ptr<FigBufferImpl>>& fixed_reads,
       const std::vector<std::shared_ptr<FigBufferImpl>>& fixed_writes,
+      const std::vector<std::shared_ptr<ExternalPin>>& fixed_exts,
       const std::unordered_map<uint32_t, TrackedPatchSlot>& patches);
 
-  void track_op_operands(const std::vector<fig_addr_t>& read_refs,
-                         const std::vector<fig_addr_t>& write_refs,
+  void track_op_operands(const std::vector<OperandSpan>& read_spans,
+                         const std::vector<OperandSpan>& write_spans,
                          size_t op_sram_bytes = 0u);
 
   void sync();

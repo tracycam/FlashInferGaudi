@@ -15,6 +15,7 @@ from ._capi import (
     FIG_DTYPE_FP32,
     FIG_DTYPE_INT32,
     FIG_DTYPE_UINT8,
+    FIG_RELEASE_FN,
     check_status,
     get_lib,
     has_device_support,
@@ -50,7 +51,34 @@ _DTYPE_ALIASES = {
 }
 
 _ALLOWED_GAUDI_DEVICE_TYPES = frozenset({"hpu", "gaudi", "gaudirt", "privateuseone"})
-_ACTIVE_CAPTURES_BY_CTX_ID: dict[int, Any] = {}
+
+# Native-owned external Python object pin registry (single source of truth in C++ FigContextImpl).
+_EXT_PINS: dict[int, Any] = {}
+_NEXT_EXT_PIN_ID: int = 1
+
+
+def _release_ext_pin_impl(token: Any, pins: dict[int, Any] = _EXT_PINS) -> None:
+    try:
+        key = int(token or 0)
+        if key:
+            pins.pop(key, None)
+    except Exception:
+        pass
+
+
+_RELEASE_EXT_PIN_CB = FIG_RELEASE_FN(_release_ext_pin_impl)
+
+
+def _alloc_ext_pin(obj: Any) -> Tuple[int, ctypes.c_void_p]:
+    global _NEXT_EXT_PIN_ID
+    tok = _NEXT_EXT_PIN_ID
+    _NEXT_EXT_PIN_ID += 1
+    _EXT_PINS[tok] = obj
+    return tok, ctypes.c_void_p(tok)
+
+
+def _cancel_ext_pin(tok: int) -> None:
+    _EXT_PINS.pop(tok, None)
 
 
 def normalize_dtype(dtype: Any) -> str:
@@ -386,7 +414,6 @@ class GaudiContext:
         self._completed_seq: int = 0
         self._inflight_refs: deque[Tuple[int, Tuple[Any, ...]]] = deque()
         self._deferred_frees: list[_DeviceStorage] = []
-        self._active_capture: Any = None
 
     @classmethod
     def borrow(cls, other: "GaudiContext") -> "GaudiContext":
@@ -461,20 +488,18 @@ class GaudiContext:
     def hbm_peak_bytes(self) -> int:
         return int(get_lib().fig_context_hbm_peak_bytes(self.handle))
 
-    def _get_active_capture(self) -> Any:
-        return _ACTIVE_CAPTURES_BY_CTX_ID.get(self._context_id)
-
-    def _set_active_capture(self, graph_obj: Any) -> None:
-        if graph_obj is None:
-            _ACTIVE_CAPTURES_BY_CTX_ID.pop(self._context_id, None)
-        else:
-            _ACTIVE_CAPTURES_BY_CTX_ID[self._context_id] = graph_obj
+    @property
+    def capture_id(self) -> int:
+        fn = getattr(get_lib(), "fig_context_capture_id", None)
+        if fn is not None:
+            return int(fn(self.handle))
+        return 1 if self.is_capturing else 0
 
     @property
     def is_capturing(self) -> bool:
         fn = getattr(get_lib(), "fig_context_is_capturing", None)
         if fn is None:
-            return self._get_active_capture() is not None
+            return False
         return bool(fn(self.handle) == 1)
 
     @property
@@ -511,6 +536,39 @@ class GaudiContext:
     def _defer_storage_release(self, storage: _DeviceStorage) -> None:
         if storage not in self._deferred_frees:
             self._deferred_frees.append(storage)
+
+    def _pin_op_owners(self, owners: Iterable[Any]) -> None:
+        """Retain non-managed external Python owners in C++ native context (single source of truth).
+
+        Native `DeviceTensor` (`_DeviceStorage`) buffers are already retained by C++ `FigContextImpl`
+        (via `shared_ptr<FigBufferImpl>` in active captures and in-flight submissions). External Python
+        objects are pinned directly into the active capture (keyed by native `capture_id`) or into the
+        most recent Eager submission, eliminating Python-side capture/lifetime split-brain across frontends.
+        """
+        if self._handle is None:
+            return
+        lib = get_lib()
+        pin_fn = getattr(lib, "fig_context_pin_external", None)
+        if pin_fn is None:
+            # Pure-host legacy stub fallback (no C++ FigContextImpl backing).
+            if not self.is_capturing:
+                self._retain_inflight(owners)
+            return
+
+        cap_id = self.capture_id
+        seen_ids: set[int] = set()
+        for obj in owners:
+            if obj is None or isinstance(obj, _DeviceStorage):
+                continue
+            oid = id(obj)
+            if oid in seen_ids:
+                continue
+            seen_ids.add(oid)
+            tok, tok_ptr = _alloc_ext_pin(obj)
+            rc = pin_fn(self._handle, ctypes.c_uint64(cap_id), tok_ptr, _RELEASE_EXT_PIN_CB)
+            if rc != 0:
+                _cancel_ext_pin(tok)
+                check_status(rc)
 
     def _retain_inflight(self, owners: Iterable[Any]) -> None:
         if self._handle is None:
@@ -565,8 +623,6 @@ class GaudiContext:
             for st in self._deferred_frees:
                 st._release_c_handle_now()
             self._deferred_frees.clear()
-            if is_last:
-                self._set_active_capture(None)
             lib.fig_context_destroy(h)
             self._handle = None
 

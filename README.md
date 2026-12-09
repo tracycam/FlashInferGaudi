@@ -56,18 +56,21 @@ GAUDI_REAL_LAYER_MODEL_DIR=/path/to/safetensors/checkpoint \
 
 ## Mod 2 Silicon Verification Receipts
 
-- **Build & Guards**: GCC 15.2.0 Release `0` warnings; `test_00_clean_capi_header` (`cc -std=c11 -Wall -Wextra -Werror`) + `test_00_ldd_layer_boundary` (`libgaudirt_ops.so` + `libgaudirt.so` only) `2/2` PASS; pure-host Release & Debug+UBSan `10/10` PASS; full Mod 2 pytest suite **`24/24` PASS (`12.11s`)**.
-- **`plan()` Metadata-Only Reuse (`B=1, kv=4096, G=8, D=128`)**: first `plan()` **`0.843 ms`** → page-ID-only update **`0.323 ms`** steady-state (`0` recompile, `V=2/6/4` exact); structural rebuild triggers cleanly when `kv_len` changes.
-- **Composable Outer Single-Graph Capture (`rms_norm + gemm + wrapper.record() + residual_add` across borrowed contexts)**: `0` BF16 bit diffs vs Eager across hot-patched inputs and metadata-only page updates (`4 → 1` submit), immediate readback without manual sync, late-bound distinct-`PatchParam` alias rejection + recovery, 16K multi-segment `record()` rejection + rollback.
+- **Build & Guards**: GCC 15.2.0 Release `0` warnings; `test_00_clean_capi_header` (`cc -std=c11 -Wall -Wextra -Werror`) + `test_00_ldd_layer_boundary` (`libgaudirt_ops.so` + `libgaudirt.so` only) `2/2` PASS; pure-host Release & Debug+UBSan `10/10` PASS; full Mod 2 pytest suite **`24/24` PASS (`12.08s`)**.
+- **Stage 4b-2 Hardening & Contracts**:
+  - `plan()` metadata-only reuse (`B=1, kv=4096, G=8, D=128`): first `plan()` **`0.722 ms`** → page-ID-only update **`0.325 ms`** steady-state (`0` recompile, `topology_epoch` unchanged, `V=2/6/4` exact).
+  - Outer `GaudiGraph` stale-plan protection: structural `plan()` rebuilds (incrementing `topology_epoch`) or `end_forward()` workspace handoffs fail fast before submitting.
+  - Slot-owned capacity enforcement (C++ + Python): derived views/slices (including zero-offset `.slice(0, ...)`) cannot shrink a `PatchSlot`'s required byte span; rejected rebinds leave the prior binding intact.
+  - Native single-source capture & external pin ownership (`fig_context_capture_id`, `fig_context_pin_external`, `fig_graph_set_addr_checked`): verified cross-frontend native `fig_capture_begin` → Python op → `fig_capture_end` → consecutive `A`/`B` launches with mid-flight `del`, plus full input/output shape & dtype checks across all composable ops (incl. `delta_rule_prepare_gates` FP32 outputs and `PatchParam`-enabled `append_paged_kv_cache_with_slots`).
 - **First Real-Weight Layer Deliverable (`Qwen3-Next` Layer 0 `GatedDeltaNet`: `H=2560, H_k=16, H_v=48, D=128, W=4`, Mod 2)**:
-  - **Correctness**: Eager vs Whole-Layer Single-Graph `GaudiGraph` **`0` bit diffs** on `prefill_y`, all 8 consecutive `decode_y[0..7]`, final `conv_state`, and final `ssm_state`. Independent FP64 reference: `Prefill(T=128)` `max_abs=4.69e-3 / l2_rel=6.14e-3`, `Decode(8 steps)` worst `max_abs=2.27e-3 / l2_rel=6.66e-3`, final `conv_state l2_rel=1.64e-3`, final `ssm_state l2_rel=5.17e-3`; `Prefill(T=512)` `max_abs=6.44e-3 / l2_rel=6.64e-3`.
-  - **Performance & Memory Watermarks**:
+  - **Correctness**: Eager vs Whole-Layer Single-Graph `GaudiGraph` **`0` bit diffs** on `prefill_y`, all 8 consecutive `decode_y[0..7]`, final `conv_state`, and final `ssm_state`. Independent FP64 reference passes **both** pointwise `|got - ref| <= atol + rtol * |ref|` (`atol=2e-2` BF16 / `1e-2` FP32 state, `rtol=2.5e-2`) and relative L2 on 100% of elements: `Prefill(T=128)` `max_abs=4.69e-3 / l2_rel=6.14e-3`, `Decode(8 steps)` worst `max_abs=2.27e-3 / l2_rel=6.66e-3`, final `conv_state l2_rel=1.64e-3`, final `ssm_state l2_rel=5.17e-3`; `Prefill(T=512)` `max_abs=6.44e-3 / l2_rel=6.64e-3`.
+  - **Performance & Context-Tracked Memory Watermarks**:
 
 | Workload (Real Layer 0 Weights) | First Compile | Host Submits (Eager → Graph) | Eager E2E | Single-Graph E2E | Speedup | Graph Ops & Peak SRAM |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| Prefill `T=512` (WY + 5×EDMA split) | `1.41 ms` | `12 → 1` | `1.845 ms` | **`1.601 ms`** | `1.15×` | `87 MME, 25 TPC, 3 EDMA, 52 SOB`; **`33.44 / 48.0 MiB`** SRAM |
-| Decode `T=1` single-step sync | `0.65 ms` | `9 → 1` | `615.6 µs` | **`116.8 µs`** | **`5.27×`** | `5 MME, 4 TPC, 0 EDMA, 6 SOB`; `0.00 MiB` SRAM |
-| Decode `T=1` steady-state amort | `0.65 ms` | `9 → 1` | `559.4 µs` | **`86.1 µs`** (`16.8 µs` submit) | **`6.50×`** | `~1.42 TB/s` eff. HBM BW; `HBM_live = HBM_peak = 166.99 MiB` |
+| Prefill `T=512` (WY + 5×EDMA split) | `1.43 ms` | `12 → 1` | `1.846 ms` | **`1.582 ms`** | `1.17×` | `87 MME, 25 TPC, 3 EDMA, 52 SOB`; **`33.44 / 48.0 MiB`** SRAM |
+| Decode `T=1` single-step sync | `0.67 ms` | `9 → 1` | `624.0 µs` | **`110.9 µs`** | **`5.62×`** | `5 MME, 4 TPC, 0 EDMA, 6 SOB`; `0.00 MiB` SRAM |
+| Decode `T=1` steady-state amort | `0.67 ms` | `9 → 1` | `521.5 µs` | **`85.8 µs`** (`5.0 µs` submit) | **`6.08×`** | `~1.42 TB/s` eff. HBM BW; tracked HBM live=peak `166.99 MiB` |
 
 - **Paged Attention Mod 2 Benchmarks (`0` HBM intermediate scratch, 48 MiB SRAM)**:
 

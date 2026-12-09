@@ -868,9 +868,43 @@ def test_recording_stub_shared_context_plan_reuse_and_graph_capture(monkeypatch)
     assert state["gemm_calls"][-1] == (4, 32, 16, p_a.patch_id, 128)
     assert state["plan_records"] == 1
 
-    # Reject set_addr on a sliced PatchParam!
-    with pytest.raises(ValueError, match="base PatchParam"):
+    # Reject set_addr on BOTH non-zero AND zero-offset slices (slice cannot shrink slot capacity)!
+    p_a_zero_slice = p_a.slice(0, (1, 16), "bfloat16")  # 32 B view at offset 0 of 256 B slot
+    assert p_a_zero_slice.patch_offset == 0
+    assert not p_a_zero_slice.is_base
+    small_32b = ctx.empty((1, 16), dtype="bfloat16")
+    with pytest.raises(ValueError, match="root PatchParam"):
         g.set_addr(p_a_half, a)
+    with pytest.raises(ValueError, match="root PatchParam"):
+        g.set_addr(p_a_zero_slice, small_32b)
+    with pytest.raises(ValueError, match="too small"):
+        g.set_addr(p_a, small_32b)
+
+    # delta_rule_prepare_gates MUST reject BF16/undersized outputs & mismatched b_raw/dt_bias in Eager & Capture!
+    ar = ctx.empty((2, 48), dtype="float32")
+    br_ok = ctx.empty((2, 48), dtype="float32")
+    br_bad_dt = ctx.empty((2, 48), dtype="bfloat16")
+    br_bad_shp = ctx.empty((3, 48), dtype="float32")
+    al = ctx.empty((48,), dtype="bfloat16")
+    dt_ok = ctx.empty((48,), dtype="bfloat16")
+    dt_bad_dt = ctx.empty((48,), dtype="float32")
+    out_bf16 = ctx.empty((2, 48), dtype="bfloat16")  # 192 B != 384 B FP32!
+    out_f32 = ctx.empty((2, 48), dtype="float32")
+    with pytest.raises(ValueError, match="out_log_decay must have dtype float32"):
+        fig.delta_rule_prepare_gates(ar, br_ok, al, dt_ok, out_bf16, out_f32)
+    with pytest.raises(ValueError, match="out_beta must have dtype float32"):
+        fig.delta_rule_prepare_gates(ar, br_ok, al, dt_ok, out_f32, out_bf16)
+    with pytest.raises(ValueError, match="b_raw must have dtype float32"):
+        fig.delta_rule_prepare_gates(ar, br_bad_dt, al, dt_ok, out_f32, out_f32)
+    with pytest.raises(ValueError, match="b_raw must have shape"):
+        fig.delta_rule_prepare_gates(ar, br_bad_shp, al, dt_ok, out_f32, out_f32)
+    with pytest.raises(ValueError, match="dt_bias must have dtype bfloat16"):
+        fig.delta_rule_prepare_gates(ar, br_ok, al, dt_bad_dt, out_f32, out_f32)
+    with pytest.raises(ValueError, match="out_log_decay must have dtype float32"):
+        with ctx.graph() as g_bad_gate:
+            p_g = g_bad_gate.param_addr(out_bf16)
+            fig.delta_rule_prepare_gates(ar, br_ok, al, dt_ok, p_g, out_f32)
+    assert not ctx.is_capturing
 
     # Binding an external Python tensor to a PatchParam keeps it alive across async g.launch()!
     class ExtMat:
