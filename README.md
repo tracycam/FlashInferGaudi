@@ -1,6 +1,6 @@
 # FlashInferGaudi
 
-Thin, FlashInfer-compatible L3a/L3b shared native execution context & Python binding over bare-metal **GaudiRT v2.0** (`libgaudirt.so` + `libgaudirt_ops.so`) for Intel Gaudi2 (HL-225).
+Thin, FlashInfer-compatible L3a/L3b shared native execution context & Python binding over bare-metal **[GaudiRT v2.0](https://github.com/tracycam/GaudiRT)** (`libgaudirt.so` + `libgaudirt_ops.so`) for Intel Gaudi2 (HL-225).
 
 **Strict Layer Isolation**:
 - Pure C11 ABI shared library (`libflashinfer_gaudi.so`) linking **only** `libgaudirt_ops.so` and `libgaudirt.so`.
@@ -29,6 +29,7 @@ Thin, FlashInfer-compatible L3a/L3b shared native execution context & Python bin
 ### Pure-Host Build & Unit Tests (No Gaudi Hardware Required)
 
 ```bash
+git clone https://github.com/tracycam/GaudiRT.git ../GaudiRT
 cmake -B build-host -DCMAKE_BUILD_TYPE=Release \
   -DFLASHINFER_GAUDI_BUILD_DEVICE=OFF \
   -DGAUDIRT_SOURCE_DIR=../GaudiRT
@@ -83,3 +84,7 @@ GAUDI_REAL_LAYER_MODEL_DIR=/path/to/safetensors/checkpoint \
 | Paged Prefill `S=2048` (`G=4, D=128`) | `(512, 512)` | 1 | `35.12 MiB` | `1.83 ms` | — | **`0.86 ms` (`19.9 T`)** |
 | Paged Prefill `S=8192` (`G=4, D=128`) | `(512, 512)` | 1 | `35.12 MiB` | `19.30 ms` | — | **`10.61 ms` (`25.9 T`)** |
 | Paged Prefill `S=16384` (`G=4, D=128`) | `(512, 512)` | 3 | `35.12 MiB` | `76.08 ms` | — | **`40.40 ms` (`27.2 T`)** |
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

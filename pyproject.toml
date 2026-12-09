@@ -10,6 +10,21 @@ readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = []
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/tracycam/FlashInferGaudi"
+Repository = "https://github.com/tracycam/FlashInferGaudi"
+Issues = "https://github.com/tracycam/FlashInferGaudi/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=7.0", "numpy>=1.24"]

@@ -1,0 +1,53 @@
+name: FlashInferGaudi Host CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  host-unit-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout FlashInferGaudi
+        uses: actions/checkout@v4
+        with:
+          path: FlashInferGaudi
+
+      - name: Checkout GaudiRT (host planning sources)
+        uses: actions/checkout@v4
+        with:
+          repository: tracycam/GaudiRT
+          path: GaudiRT
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+          python -m pip install --upgrade pip pytest numpy
+
+      - name: Configure and build pure-host Release (no Gaudi2 SDK required)
+        working-directory: FlashInferGaudi
+        run: |
+          cmake -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFLASHINFER_GAUDI_BUILD_DEVICE=OFF \
+            -DGAUDIRT_SOURCE_DIR="$PWD/../GaudiRT"
+          cmake --build build-host -j"$(nproc)"
+
+      - name: Run C11 ABI Header Guard
+        working-directory: FlashInferGaudi
+        run: ctest --test-dir build-host --output-on-failure -V
+
+      - name: Run Pure-Host Python Unit Tests
+        working-directory: FlashInferGaudi
+        run: |
+          FLASHINFER_GAUDI_LIB="$PWD/build-host/libflashinfer_gaudi.so" \
+          PYTHONPATH="$PWD" \
+          pytest -v tests/test_host_plan_unit.py
