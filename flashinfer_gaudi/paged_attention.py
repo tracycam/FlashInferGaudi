@@ -10,6 +10,7 @@ from typing import Any, Optional, Sequence, Tuple
 from ._capi import (
     FIG_KV_HND,
     FIG_KV_NHD,
+    FigAddr,
     FigPlanRequest,
     FigPlanSummary,
     check_status,
@@ -24,6 +25,7 @@ from .device import (
     normalize_dtype,
     to_int32_array,
 )
+from .graph import PatchParam
 
 
 def _parse_kv_layout(kv_layout: str) -> int:
@@ -489,7 +491,9 @@ class _BasePagedKVCacheWrapper:
         self._ctx: GaudiContext = eff_ctx
         self._plan: Optional[ctypes.c_void_p] = None
         self._plan_ws_owner: Any = None
+        self._plan_ws_addr: int = 0
         self._info: Optional[PlanInfo] = None
+        self._last_plan_reused_graph: bool = False
 
     @property
     def kv_layout(self) -> str:
@@ -498,6 +502,11 @@ class _BasePagedKVCacheWrapper:
     @property
     def plan_info(self) -> Optional[PlanInfo]:
         return self._info
+
+    @property
+    def last_plan_reused_graph(self) -> bool:
+        """True if the most recent plan() call reused the compiled GraphExec (metadata-only update)."""
+        return self._last_plan_reused_graph
 
     def _plan_impl(
         self,
@@ -541,12 +550,30 @@ class _BasePagedKVCacheWrapper:
             tile_k=tile_k,
         )
         lib = get_lib()
-        # Re-validate live workspace buffer and release any previous plan owned by this wrapper
-        # (waiting for its last in-flight run and yielding its exclusive workspace claim).
         ws_view = extract_device_view(
             self._workspace_obj, "float_workspace_buffer", expected_ctx=self._ctx
         )
         self._workspace = ws_view
+
+        # Fast path: when updating an existing plan on the same workspace base address,
+        # reuse the compiled GraphExec whenever only physical page IDs changed!
+        if self._plan is not None and ws_view.data_ptr == self._plan_ws_addr:
+            summary = FigPlanSummary()
+            reused = ctypes.c_uint32(0)
+            check_status(
+                lib.fig_compiled_plan_update(
+                    self._plan,
+                    ctypes.byref(req),
+                    ctypes.c_size_t(ws_view.nbytes),
+                    ctypes.byref(summary),
+                    ctypes.byref(reused),
+                )
+            )
+            self._info = PlanInfo._from_c(summary)
+            self._last_plan_reused_graph = bool(reused.value == 1)
+            return self._info
+
+        # Initial plan or changed workspace base: release any prior plan and compile fresh.
         self.end_forward()
 
         new_plan = ctypes.c_void_p()
@@ -563,9 +590,11 @@ class _BasePagedKVCacheWrapper:
         )
         self._plan = new_plan
         self._plan_ws_owner = ws_view.owner
+        self._plan_ws_addr = ws_view.data_ptr
         if isinstance(self._plan_ws_owner, _DeviceStorage):
             self._plan_ws_owner.active_plan_count += 1
         self._info = PlanInfo._from_c(summary)
+        self._last_plan_reused_graph = False
         return self._info
 
     def run(
@@ -634,13 +663,93 @@ class _BasePagedKVCacheWrapper:
         )
         return out_obj
 
+    def record(
+        self,
+        q: Any,
+        paged_kv_cache: Tuple[Any, Any],
+        *,
+        out: Any,
+    ) -> Any:
+        """Record a single-segment paged-attention plan flatly into an active `with ctx.graph():` capture.
+
+        Accepts DeviceTensor / external Gaudi tensors or PatchParams for q, k_cache, v_cache, and out.
+        Multi-segment plans (>1 GraphExec segment, e.g. 16K prefill) raise NotImplementedError;
+        execute those explicitly outside capture via run().
+        """
+        if self._plan is None or self._info is None:
+            raise RuntimeError("Wrapper.plan() must be called before record()")
+        if not self._ctx.is_capturing:
+            raise RuntimeError("Wrapper.record() must be called inside `with ctx.graph():`")
+        if not isinstance(paged_kv_cache, (tuple, list)) or len(paged_kv_cache) != 2:
+            raise TypeError("paged_kv_cache must be a 2-tuple (k_cache, v_cache)")
+        if out is None:
+            raise ValueError("Wrapper.record() requires an explicit pre-allocated or PatchParam `out`")
+
+        info = self._info
+        expected_q = (info.total_q_tokens, info.num_qo_heads, info.head_dim)
+        fixed_owners: list[Any] = [self._plan_ws_owner]
+
+        def _resolve(obj: Any, name: str, expected_shape: Optional[Tuple[int, ...]] = None) -> FigAddr:
+            if isinstance(obj, PatchParam):
+                if not obj.ctx.same_context(self._ctx):
+                    raise ValueError(f"{name}: PatchParam belongs to a different GaudiContext")
+                if obj.dtype is not None and obj.dtype != "bfloat16":
+                    raise ValueError(f"{name} must be bfloat16, got {obj.dtype}")
+                if expected_shape is not None and obj.shape is not None and obj.shape != expected_shape:
+                    raise ValueError(f"{name} shape {obj.shape} != planned {expected_shape}")
+                return obj._c_addr
+            v = extract_device_view(obj, name, expected_ctx=self._ctx)
+            if v.dtype != "bfloat16":
+                raise ValueError(f"{name} must be bfloat16, got {v.dtype}")
+            if expected_shape is not None and v.shape != expected_shape:
+                raise ValueError(f"{name} shape {v.shape} != planned {expected_shape}")
+            fixed_owners.append(v.owner)
+            return FigAddr(addr=v.data_ptr, graph_id=0, patch_id=0, patch_offset=0)
+
+        q_addr = _resolve(q, "q", expected_q)
+        k_addr = _resolve(paged_kv_cache[0], "k_cache")
+        v_addr = _resolve(paged_kv_cache[1], "v_cache")
+        out_addr = _resolve(out, "out", expected_q)
+
+        # Validate KV cache shape when concrete tensors are passed (PatchParams checked if shaped).
+        for name, kv_obj in (("k_cache", paged_kv_cache[0]), ("v_cache", paged_kv_cache[1])):
+            shp = kv_obj.shape if isinstance(kv_obj, PatchParam) else extract_device_view(
+                kv_obj, name, expected_ctx=self._ctx
+            ).shape
+            if shp is not None:
+                if len(shp) != 4:
+                    raise ValueError(f"{name} must be 4D, got {shp}")
+                if self._kv_layout == "NHD":
+                    num_pages, page_size, num_kv_heads, head_dim = shp
+                else:
+                    num_pages, num_kv_heads, page_size, head_dim = shp
+                if page_size != info.page_size or num_kv_heads != info.num_kv_heads or head_dim != info.head_dim:
+                    raise ValueError(
+                        f"{name} (page_size={page_size}, H_kv={num_kv_heads}, D={head_dim}) "
+                        f"!= planned (page_size={info.page_size}, H_kv={info.num_kv_heads}, D={info.head_dim})"
+                    )
+                if num_pages < info.required_num_pages:
+                    raise ValueError(
+                        f"{name} has {num_pages} pages, but planned indices require >= {info.required_num_pages}"
+                    )
+
+        check_status(
+            get_lib().fig_compiled_plan_record(self._plan, q_addr, k_addr, v_addr, out_addr)
+        )
+        active_cap = self._ctx._get_active_capture()
+        if active_cap is not None:
+            active_cap._record_fixed_owners(fixed_owners)
+        return out
+
     def end_forward(self) -> None:
         if self._plan is not None:
             plan = self._plan
             ws_owner = self._plan_ws_owner
             self._plan = None
             self._plan_ws_owner = None
+            self._plan_ws_addr = 0
             self._info = None
+            self._last_plan_reused_graph = False
             lib = get_lib()
             try:
                 check_status(lib.fig_compiled_plan_wait(plan))

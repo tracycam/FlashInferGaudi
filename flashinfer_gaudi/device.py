@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Minimal single-card Gaudi2 context, RAII DeviceTensor, and BF16/host interop helpers."""
+"""Single-card Gaudi2 shared native context, RAII DeviceTensor, and BF16/host interop helpers."""
 
 from __future__ import annotations
 
@@ -10,13 +10,28 @@ from dataclasses import dataclass
 import struct
 from typing import Any, Iterable, Optional, Sequence, Tuple
 
-from ._capi import check_status, get_lib, has_device_support
+from ._capi import (
+    FIG_DTYPE_BF16,
+    FIG_DTYPE_FP32,
+    FIG_DTYPE_INT32,
+    FIG_DTYPE_UINT8,
+    check_status,
+    get_lib,
+    has_device_support,
+)
 
 _DTYPE_ITEMSIZE = {
     "bfloat16": 2,
     "int32": 4,
     "float32": 4,
     "uint8": 1,
+}
+
+_DTYPE_ENUM = {
+    "bfloat16": FIG_DTYPE_BF16,
+    "float32": FIG_DTYPE_FP32,
+    "int32": FIG_DTYPE_INT32,
+    "uint8": FIG_DTYPE_UINT8,
 }
 
 _DTYPE_ALIASES = {
@@ -35,6 +50,7 @@ _DTYPE_ALIASES = {
 }
 
 _ALLOWED_GAUDI_DEVICE_TYPES = frozenset({"hpu", "gaudi", "gaudirt", "privateuseone"})
+_ACTIVE_CAPTURES_BY_CTX_ID: dict[int, Any] = {}
 
 
 def normalize_dtype(dtype: Any) -> str:
@@ -46,6 +62,10 @@ def normalize_dtype(dtype: Any) -> str:
 
 def dtype_itemsize(dtype: str) -> int:
     return _DTYPE_ITEMSIZE[normalize_dtype(dtype)]
+
+
+def dtype_to_fig_enum(dtype: Any) -> int:
+    return _DTYPE_ENUM[normalize_dtype(dtype)]
 
 
 def _shape_numel(shape: Sequence[int]) -> int:
@@ -118,6 +138,19 @@ def _flatten_floats(obj: Any) -> list[float]:
         else:
             out.append(float(item))
     return out
+
+
+def _float32_to_bytes(values: Any, dt: str) -> bytes:
+    if dt == "bfloat16":
+        return float32_to_bf16_u16_bytes(values)
+    if dt == "float32":
+        try:
+            import numpy as np  # type: ignore
+
+            return np.ascontiguousarray(values, dtype=np.float32).tobytes()
+        except ImportError:
+            return array.array("f", _flatten_floats(values)).tobytes()
+    raise ValueError(f"float32 conversion only supports bfloat16 or float32, got {dt}")
 
 
 def to_int32_array(seq: Any, name: str) -> Tuple[ctypes.Array, int]:
@@ -207,6 +240,16 @@ def _validate_external_device(
             )
 
 
+def _same_context(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    id_a = getattr(a, "_context_id", 0)
+    id_b = getattr(b, "_context_id", 0)
+    return bool(id_a and id_b and id_a == id_b)
+
+
 @dataclass(frozen=True)
 class DeviceBufferView:
     data_ptr: int
@@ -222,10 +265,11 @@ def extract_device_view(
 ) -> DeviceBufferView:
     """Accept DeviceTensor or any contiguous Gaudi device object exposing data_ptr/shape/dtype."""
     if isinstance(obj, DeviceTensor):
-        if expected_ctx is not None and obj.ctx is not expected_ctx:
+        if expected_ctx is not None and not _same_context(obj.ctx, expected_ctx):
             raise ValueError(
-                f"{name}: DeviceTensor belongs to a different GaudiContext "
-                f"(module_id={obj.ctx.module_id} != {expected_ctx.module_id})"
+                f"{name}: DeviceTensor belongs to a different native GaudiContext "
+                f"(module_id={obj.ctx.module_id}, ctx_id={obj.ctx.context_id} != "
+                f"module_id={expected_ctx.module_id}, ctx_id={expected_ctx.context_id})"
             )
         return DeviceBufferView(
             data_ptr=obj.data_ptr(),
@@ -249,8 +293,8 @@ def extract_device_view(
     if nbytes > 0 and ptr == 0:
         raise ValueError(f"{name}: null device pointer")
     ctx = getattr(obj, "ctx", None)
-    if expected_ctx is not None and ctx is not None and ctx is not expected_ctx:
-        raise ValueError(f"{name}: external tensor belongs to a different GaudiContext")
+    if expected_ctx is not None and ctx is not None and not _same_context(ctx, expected_ctx):
+        raise ValueError(f"{name}: external tensor belongs to a different native GaudiContext")
     return DeviceBufferView(
         data_ptr=ptr, shape=shape, dtype=dtype, nbytes=nbytes, ctx=ctx, owner=obj
     )
@@ -299,7 +343,12 @@ class _DeviceStorage:
 
 
 class GaudiContext:
-    """Single-card Gaudi2 L3 execution context owning Device, Compute Stream, KernelCache, and SramArena."""
+    """Single-card Gaudi2 L3a shared native execution context.
+
+    Multiple peer frontends (standalone Python and future PyTorch PrivateUse1) can share
+    the exact same underlying native Device, Compute Stream, KernelCache, SramArena, and
+    storage-lifetime registry via GaudiContext.borrow() / GaudiContext.from_native_handle().
+    """
 
     def __init__(
         self,
@@ -308,26 +357,63 @@ class GaudiContext:
         aot_dir: str = "",
         include_dir: str = "",
         cache_dir: str = "",
+        _retained_handle: Optional[ctypes.c_void_p] = None,
     ) -> None:
         if not has_device_support():
             raise RuntimeError(
                 "libflashinfer_gaudi.so was built with FLASHINFER_GAUDI_BUILD_DEVICE=OFF"
             )
         lib = get_lib()
-        out = ctypes.c_void_p()
-        rc = lib.fig_context_create(
-            ctypes.c_uint32(module_id),
-            aot_dir.encode("utf-8") if aot_dir else b"",
-            include_dir.encode("utf-8") if include_dir else b"",
-            cache_dir.encode("utf-8") if cache_dir else b"",
-            ctypes.byref(out),
-        )
-        check_status(rc)
+        if _retained_handle is not None:
+            out = _retained_handle
+            mod_fn = getattr(lib, "fig_context_module_id", None)
+            self.module_id = int(mod_fn(out)) if mod_fn is not None else int(module_id)
+        else:
+            out = ctypes.c_void_p()
+            rc = lib.fig_context_create(
+                ctypes.c_uint32(module_id),
+                aot_dir.encode("utf-8") if aot_dir else b"",
+                include_dir.encode("utf-8") if include_dir else b"",
+                cache_dir.encode("utf-8") if cache_dir else b"",
+                ctypes.byref(out),
+            )
+            check_status(rc)
+            self.module_id = int(module_id)
+
         self._handle: Optional[ctypes.c_void_p] = out
-        self.module_id = int(module_id)
+        id_fn = getattr(lib, "fig_context_id", None)
+        self._context_id: int = int(id_fn(out)) if id_fn is not None else id(self)
         self._completed_seq: int = 0
         self._inflight_refs: deque[Tuple[int, Tuple[Any, ...]]] = deque()
         self._deferred_frees: list[_DeviceStorage] = []
+        self._active_capture: Any = None
+
+    @classmethod
+    def borrow(cls, other: "GaudiContext") -> "GaudiContext":
+        """Retain an additional handle sharing the exact same native Gaudi2 context and stream."""
+        if not isinstance(other, GaudiContext):
+            raise TypeError("GaudiContext.borrow expects a GaudiContext instance")
+        return cls.from_native_handle(other.handle, module_id=other.module_id)
+
+    @classmethod
+    def from_native_handle(
+        cls, native_handle: Any, *, module_id: int = 0
+    ) -> "GaudiContext":
+        """Retain a raw C fig_context_t* pointer (int or c_void_p) as a shared GaudiContext."""
+        if not has_device_support():
+            raise RuntimeError(
+                "libflashinfer_gaudi.so was built with FLASHINFER_GAUDI_BUILD_DEVICE=OFF"
+            )
+        raw_ptr = (
+            native_handle
+            if isinstance(native_handle, ctypes.c_void_p)
+            else ctypes.c_void_p(int(native_handle))
+        )
+        if not raw_ptr.value:
+            raise ValueError("from_native_handle: null fig_context_t* handle")
+        out = ctypes.c_void_p()
+        check_status(get_lib().fig_context_retain(raw_ptr, ctypes.byref(out)))
+        return cls(module_id=module_id, _retained_handle=out)
 
     @property
     def handle(self) -> ctypes.c_void_p:
@@ -336,12 +422,74 @@ class GaudiContext:
         return self._handle
 
     @property
+    def native_handle(self) -> int:
+        return int(self.handle.value or 0)
+
+    @property
+    def context_id(self) -> int:
+        return self._context_id
+
+    @property
+    def handle_count(self) -> int:
+        fn = getattr(get_lib(), "fig_context_handle_count", None)
+        return int(fn(self.handle)) if fn is not None else 1
+
+    def same_context(self, other: Any) -> bool:
+        return _same_context(self, other)
+
+    @property
     def device(self) -> str:
         return f"gaudi:{self.module_id}"
 
     @property
+    def last_submit_seq(self) -> int:
+        return int(get_lib().fig_context_last_submit_seq(self.handle))
+
+    @property
     def sram_capacity(self) -> int:
         return int(get_lib().fig_context_sram_capacity(self.handle))
+
+    @property
+    def sram_used(self) -> int:
+        return int(get_lib().fig_context_sram_used(self.handle))
+
+    @property
+    def hbm_allocated_bytes(self) -> int:
+        return int(get_lib().fig_context_hbm_allocated_bytes(self.handle))
+
+    @property
+    def hbm_peak_bytes(self) -> int:
+        return int(get_lib().fig_context_hbm_peak_bytes(self.handle))
+
+    def _get_active_capture(self) -> Any:
+        return _ACTIVE_CAPTURES_BY_CTX_ID.get(self._context_id)
+
+    def _set_active_capture(self, graph_obj: Any) -> None:
+        if graph_obj is None:
+            _ACTIVE_CAPTURES_BY_CTX_ID.pop(self._context_id, None)
+        else:
+            _ACTIVE_CAPTURES_BY_CTX_ID[self._context_id] = graph_obj
+
+    @property
+    def is_capturing(self) -> bool:
+        fn = getattr(get_lib(), "fig_context_is_capturing", None)
+        if fn is None:
+            return self._get_active_capture() is not None
+        return bool(fn(self.handle) == 1)
+
+    @property
+    def captured_tpc_ops(self) -> int:
+        return int(get_lib().fig_context_captured_tpc_ops(self.handle))
+
+    @property
+    def captured_mme_ops(self) -> int:
+        return int(get_lib().fig_context_captured_mme_ops(self.handle))
+
+    def graph(self) -> Any:
+        """Return a composable single-graph Stream Capture context manager (`with ctx.graph() as g:`)."""
+        from .graph import GaudiGraph
+
+        return GaudiGraph(self)
 
     def _reap_inflight(self) -> None:
         if self._handle is None:
@@ -402,16 +550,24 @@ class GaudiContext:
     def close(self) -> None:
         if self._handle is not None:
             h = self._handle
-            # Drain all device work first, release Python refs while C context is live, then destroy.
-            try:
-                get_lib().fig_context_sync(h)
-            except Exception:
-                pass
+            lib = get_lib()
+            self._reap_inflight()
+            cnt_fn = getattr(lib, "fig_context_handle_count", None)
+            is_last = True if cnt_fn is None else (int(cnt_fn(h)) <= 1)
+            # Only drain the shared stream on close when releasing the final handle OR when
+            # this wrapper still holds in-flight external Python references.
+            if is_last or self._inflight_refs:
+                try:
+                    lib.fig_context_sync(h)
+                except Exception:
+                    pass
             self._inflight_refs.clear()
             for st in self._deferred_frees:
                 st._release_c_handle_now()
             self._deferred_frees.clear()
-            get_lib().fig_context_destroy(h)
+            if is_last:
+                self._set_active_capture(None)
+            lib.fig_context_destroy(h)
             self._handle = None
 
     def __enter__(self) -> "GaudiContext":
@@ -455,17 +611,7 @@ class GaudiContext:
                 shape = tuple(int(d) for d in values.shape)
             else:
                 raise ValueError("shape is required when input has no .shape attribute")
-        if dt == "bfloat16":
-            raw = float32_to_bf16_u16_bytes(values)
-        elif dt == "float32":
-            try:
-                import numpy as np  # type: ignore
-
-                raw = np.ascontiguousarray(values, dtype=np.float32).tobytes()
-            except ImportError:
-                raw = array.array("f", _flatten_floats(values)).tobytes()
-        else:
-            raise ValueError(f"from_float32 only supports bfloat16 or float32, got {dt}")
+        raw = _float32_to_bytes(values, dt)
         return self.from_host_bytes(raw, shape, dt)
 
     def from_int32(self, values: Any, shape: Optional[Sequence[int]] = None) -> "DeviceTensor":
@@ -601,6 +747,16 @@ class DeviceTensor:
             )
         )
         self.ctx._reap_inflight()
+
+    def copy_from_float32(self, values: Any) -> None:
+        raw = _float32_to_bytes(values, self._dtype)
+        self.copy_from_bytes(raw)
+
+    def copy_from_int32(self, values: Any) -> None:
+        if self._dtype != "int32":
+            raise ValueError(f"copy_from_int32 requires int32 tensor, got {self._dtype}")
+        c_arr, _ = to_int32_array(values, "values")
+        self.copy_from_bytes(bytes(c_arr))
 
     def to_bytes(self) -> bytes:
         buf = ctypes.create_string_buffer(self._nbytes)

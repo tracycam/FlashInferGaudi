@@ -524,3 +524,385 @@ def test_recording_stub_inflight_storage_retention_and_defaults(monkeypatch):
     assert ext_ref() is None
     w.end_forward()
     ctx.close()
+
+
+def test_host_delta_rule_wy_plan_query():
+    # Real Qwen3-Next linear-attention geometry:
+    # H_k=16, H_v=48 (GQA=3), K=V=128, FP32 state, single-sequence T=512 and T=4096.
+    p512 = fig.delta_rule_wy_plan(
+        num_k_heads=16,
+        num_v_heads=48,
+        head_k_dim=128,
+        head_v_dim=128,
+        num_slots=4,
+        num_tokens=512,
+        batch_size=1,
+    )
+    assert p512.gqa_ratio == 3
+    assert p512.num_chunks == 8
+    assert p512.use_mme_scan is True
+    assert p512.fits_graph_budget is True
+    assert 0 < p512.sram_workspace_bytes <= 48 * 1024 * 1024
+
+    p4k = fig.delta_rule_wy_plan(
+        num_k_heads=16,
+        num_v_heads=48,
+        head_k_dim=128,
+        head_v_dim=128,
+        num_slots=4,
+        num_tokens=4096,
+        batch_size=1,
+    )
+    assert p4k.use_mme_scan is True
+    assert p4k.fits_graph_budget is True
+    assert p4k.sram_workspace_bytes <= 48 * 1024 * 1024
+
+    # Multi-sequence varlen (B=2) falls back cleanly to VRF varlen TPC scan.
+    p_varlen = fig.delta_rule_wy_plan(
+        num_k_heads=16,
+        num_v_heads=48,
+        head_k_dim=128,
+        head_v_dim=128,
+        num_slots=4,
+        num_tokens=256,
+        batch_size=2,
+    )
+    assert p_varlen.use_mme_scan is False
+    assert p_varlen.fits_graph_budget is True
+
+    # Fail-fast validation on invalid GQA / K alignment.
+    with pytest.raises(ValueError):
+        fig.delta_rule_wy_plan(16, 47, 128, 128, 4, 128, 1)
+    with pytest.raises(ValueError):
+        fig.delta_rule_wy_plan(16, 48, 7, 128, 4, 128, 1)
+
+
+def test_recording_stub_shared_context_plan_reuse_and_graph_capture(monkeypatch):
+    """Pure-host recording C-ABI stub covering:
+    - GaudiContext.borrow / from_native_handle ref-counted zero-copy interop
+    - plan() metadata-only reuse (fig_compiled_plan_update) vs structural rebuild
+    - Composable outer `with ctx.graph() as g:` capture, rollback on exception, PatchParam slicing,
+      and async lifetime retention for fixed + bound external tensors.
+    """
+    state = {
+        "next_addr": 0x20000000,
+        "next_handle": 500,
+        "next_ctx_id": 1,
+        "ctx_handles": {},   # handle -> ctx_id
+        "ctx_refcnt": {},    # ctx_id -> count
+        "ctx_syncs": [],
+        "bufs": {},          # handle -> (addr, size)
+        "submit_seq": 0,
+        "completed_seq": 0,
+        "capturing": False,
+        "capture_aborts": 0,
+        "next_patch_id": 1,
+        "plan_creates": 0,
+        "plan_updates": 0,
+        "plan_destroys": 0,
+        "plan_records": 0,
+        "gemm_calls": [],
+        "graph_set_addrs": [],
+        "graph_launches": 0,
+        "last_plan_pages": None,
+    }
+
+    class StubLib:
+        def fig_has_device_support(self):
+            return 1
+
+        def fig_last_error(self):
+            return b"stub error"
+
+        def fig_context_create(self, mod_id, aot, inc, cache, out_ptr):
+            cid = state["next_ctx_id"]
+            state["next_ctx_id"] += 1
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            state["ctx_handles"][h] = cid
+            state["ctx_refcnt"][cid] = 1
+            out_ptr._obj.value = h
+            return _capi.FIG_OK
+
+        def fig_context_retain(self, ctx, out_ptr):
+            raw = int(ctx.value if hasattr(ctx, "value") else ctx)
+            cid = state["ctx_handles"][raw]
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            state["ctx_handles"][h] = cid
+            state["ctx_refcnt"][cid] += 1
+            out_ptr._obj.value = h
+            return _capi.FIG_OK
+
+        def fig_context_destroy(self, ctx):
+            raw = int(ctx.value if hasattr(ctx, "value") else ctx)
+            cid = state["ctx_handles"].pop(raw, None)
+            if cid is not None:
+                state["ctx_refcnt"][cid] -= 1
+
+        def fig_context_id(self, ctx):
+            raw = int(ctx.value if hasattr(ctx, "value") else ctx)
+            return state["ctx_handles"][raw]
+
+        def fig_context_module_id(self, ctx):
+            return 2
+
+        def fig_context_handle_count(self, ctx):
+            raw = int(ctx.value if hasattr(ctx, "value") else ctx)
+            return state["ctx_refcnt"][state["ctx_handles"][raw]]
+
+        def fig_context_sync(self, ctx):
+            raw = int(ctx.value if hasattr(ctx, "value") else ctx)
+            state["ctx_syncs"].append(raw)
+            state["completed_seq"] = state["submit_seq"]
+            return _capi.FIG_OK
+
+        def fig_context_last_submit_seq(self, ctx):
+            return state["submit_seq"]
+
+        def fig_context_poll_completed_seq(self, ctx):
+            return state["completed_seq"]
+
+        def fig_context_sram_capacity(self, ctx):
+            return 48 * 1024 * 1024
+
+        def fig_context_is_capturing(self, ctx):
+            return 1 if state["capturing"] else 0
+
+        def fig_buffer_alloc(self, ctx, size, out_ptr):
+            sz = int(size.value if hasattr(size, "value") else size)
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            addr = state["next_addr"]
+            state["next_addr"] += ((sz + 4095) // 4096) * 4096
+            state["bufs"][h] = (addr, sz)
+            out_ptr._obj.value = h
+            return _capi.FIG_OK
+
+        def fig_buffer_free(self, handle):
+            pass
+
+        def fig_buffer_addr(self, handle):
+            h = int(handle.value if hasattr(handle, "value") else handle)
+            return state["bufs"][h][0]
+
+        def fig_buffer_size(self, handle):
+            h = int(handle.value if hasattr(handle, "value") else handle)
+            return state["bufs"][h][1]
+
+        def _fill_summary(self, req, s):
+            s.num_requests = req.batch_size
+            s.total_q_tokens = 2
+            s.num_qo_heads = req.num_qo_heads
+            s.num_kv_heads = req.num_kv_heads
+            s.head_dim = req.head_dim
+            s.page_size = req.page_size
+            s.required_num_pages = 4
+            s.kv_layout = req.kv_layout
+            s.tile_q = 2
+            s.tile_k = 128
+            s.num_segments = 1
+            s.effective_sm_scale = 1.0 / math.sqrt(req.head_dim)
+
+        def fig_compiled_plan_create(self, ctx, req_ptr, ws_addr, ws_sz, out_plan, out_summary):
+            state["plan_creates"] += 1
+            req = req_ptr._obj
+            state["last_plan_pages"] = int(req.paged_kv_indices_len)
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            out_plan._obj.value = h
+            self._fill_summary(req, out_summary._obj)
+            return _capi.FIG_OK
+
+        def fig_compiled_plan_update(self, plan, req_ptr, ws_sz, out_summary, out_reused):
+            state["plan_updates"] += 1
+            req = req_ptr._obj
+            reused = 1 if int(req.paged_kv_indices_len) == state["last_plan_pages"] else 0
+            state["last_plan_pages"] = int(req.paged_kv_indices_len)
+            out_reused._obj.value = reused
+            self._fill_summary(req, out_summary._obj)
+            return _capi.FIG_OK
+
+        def fig_compiled_plan_wait(self, plan):
+            return _capi.FIG_OK
+
+        def fig_compiled_plan_destroy(self, plan):
+            state["plan_destroys"] += 1
+
+        def fig_compiled_plan_record(self, plan, q, k, v, out):
+            state["plan_records"] += 1
+            return _capi.FIG_OK
+
+        def fig_capture_begin(self, ctx):
+            state["capturing"] = True
+            return _capi.FIG_OK
+
+        def fig_capture_param_addr(self, ctx, initial_addr, out_param):
+            pid = state["next_patch_id"]
+            state["next_patch_id"] += 1
+            p = out_param._obj
+            p.addr = int(initial_addr.value if hasattr(initial_addr, "value") else initial_addr)
+            p.graph_id = 77
+            p.patch_id = pid
+            p.patch_offset = 0
+            return _capi.FIG_OK
+
+        def fig_capture_end(self, ctx, out_graph):
+            state["capturing"] = False
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            out_graph._obj.value = h
+            return _capi.FIG_OK
+
+        def fig_capture_abort(self, ctx):
+            state["capturing"] = False
+            state["capture_aborts"] += 1
+
+        def fig_graph_stats(self, graph, out_stats):
+            st = out_stats._obj
+            st.num_mme_ops = 3
+            st.num_tpc_ops = 2
+            st.num_edma_ops = 1
+            st.peak_capture_sram_bytes = 1024 * 1024
+            return _capi.FIG_OK
+
+        def fig_graph_set_addr(self, graph, param, new_addr):
+            addr = int(new_addr.value if hasattr(new_addr, "value") else new_addr)
+            state["graph_set_addrs"].append((int(param.patch_id), addr))
+            return _capi.FIG_OK
+
+        def fig_graph_launch(self, ctx, graph):
+            state["graph_launches"] += 1
+            state["submit_seq"] += 1
+            return _capi.FIG_OK
+
+        def fig_graph_destroy(self, graph):
+            pass
+
+        def fig_gemm(self, ctx, gp_ptr):
+            gp = gp_ptr._obj
+            state["gemm_calls"].append(
+                (int(gp.m), int(gp.n), int(gp.k), int(gp.a.patch_id), int(gp.a.patch_offset))
+            )
+            if not state["capturing"]:
+                state["submit_seq"] += 1
+            return _capi.FIG_OK
+
+    stub = StubLib()
+    for mod in (
+        _capi,
+        "flashinfer_gaudi.device",
+        "flashinfer_gaudi.graph",
+        "flashinfer_gaudi.ops",
+        "flashinfer_gaudi.paged_attention",
+    ):
+        if isinstance(mod, str):
+            monkeypatch.setattr(f"{mod}.get_lib", lambda: stub)
+        else:
+            monkeypatch.setattr(mod, "get_lib", lambda: stub)
+    monkeypatch.setattr(_capi, "has_device_support", lambda: True)
+    monkeypatch.setattr("flashinfer_gaudi.device.has_device_support", lambda: True)
+
+    ctx = GaudiContext(module_id=2)
+    ctx_b = GaudiContext.borrow(ctx)
+    ctx_c = GaudiContext.from_native_handle(ctx.native_handle)
+    ctx_other = GaudiContext(module_id=2)
+
+    assert ctx.context_id == ctx_b.context_id == ctx_c.context_id
+    assert ctx.context_id != ctx_other.context_id
+    assert ctx.handle_count == 3
+
+    # Tensor allocated on ctx works zero-copy on borrowed ctx_b, rejected on unrelated ctx_other!
+    a = ctx.empty((8, 16), dtype="bfloat16")
+    b = ctx_b.empty((32, 16), dtype="bfloat16")
+    c = ctx.empty((8, 32), dtype="bfloat16")
+    fig.gemm(a, b, c, trans_b=True, ctx=ctx_b)
+    assert state["gemm_calls"][-1] == (8, 32, 16, 0, 0)
+
+    other_t = ctx_other.empty((8, 16), dtype="bfloat16")
+    with pytest.raises(ValueError, match="different native GaudiContext"):
+        fig.gemm(other_t, b, c, trans_b=True)
+
+    # Closing a borrowed handle with no pending external refs MUST NOT sync the shared stream!
+    ctx_c.close()
+    assert len(state["ctx_syncs"]) == 0
+    assert ctx.handle_count == 2
+
+    # plan() metadata-only reuse vs structural rebuild
+    ws = ctx.empty((1024 * 1024,), dtype="uint8")
+    kc = ctx.empty((4, 16, 4, 128), dtype="bfloat16")
+    vc = ctx.empty((4, 16, 4, 128), dtype="bfloat16")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws)
+    w.plan([0, 2], [0, 1], [0], [2], 16, 4, 128, 16, max_num_pages=4)
+    assert state["plan_creates"] == 1 and state["plan_updates"] == 0
+    assert w.last_plan_reused_graph is False
+
+    # Same topology, different page ID -> metadata-only update (0 destroys, 0 creates!)
+    w.plan([0, 2], [0, 1], [2], [2], 16, 4, 128, 16, max_num_pages=4)
+    assert state["plan_creates"] == 1 and state["plan_updates"] == 1 and state["plan_destroys"] == 0
+    assert w.last_plan_reused_graph is True
+
+    # Structural change (2 pages instead of 1) -> rebuild via update (reused=False)
+    w.plan([0, 2], [0, 2], [2, 3], [2], 16, 4, 128, 16, max_num_pages=4)
+    assert state["plan_updates"] == 2 and w.last_plan_reused_graph is False
+
+    # Exception inside `with ctx.graph():` triggers clean abort_capture()!
+    with pytest.raises(RuntimeError, match="boom"):
+        with ctx.graph() as g_fail:
+            _ = g_fail.param_addr(a)
+            raise RuntimeError("boom")
+    assert state["capture_aborts"] == 1
+    assert not ctx.is_capturing
+
+    # Normal composable capture with borrowed context + PatchParam slice + paged attention record
+    q = ctx.empty((2, 16, 128), dtype="bfloat16")
+    out_attn = ctx.empty((2, 16, 128), dtype="bfloat16")
+    with ctx.graph() as g:
+        p_a = g.param_addr(a)
+        p_a_half = p_a.slice(128, (4, 16), "bfloat16")
+        p_c_half = g.param_addr(c).slice(0, (4, 32), "bfloat16")
+        fig.gemm(p_a_half, b, p_c_half, trans_b=True, ctx=ctx_b)
+        w.record(q, (kc, vc), out=out_attn)
+    assert g.is_compiled
+    assert g.stats.num_mme_ops == 3 and g.stats.peak_capture_sram_bytes == 1024 * 1024
+    assert state["gemm_calls"][-1] == (4, 32, 16, p_a.patch_id, 128)
+    assert state["plan_records"] == 1
+
+    # Reject set_addr on a sliced PatchParam!
+    with pytest.raises(ValueError, match="base PatchParam"):
+        g.set_addr(p_a_half, a)
+
+    # Binding an external Python tensor to a PatchParam keeps it alive across async g.launch()!
+    class ExtMat:
+        def __init__(self, ptr: int):
+            self._ptr = ptr
+            self.shape = (8, 16)
+            self.dtype = "bfloat16"
+            self.device = "gaudi:2"
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def is_contiguous(self) -> bool:
+            return True
+
+    ext_a = ExtMat(0x91000000)
+    ext_ref = weakref.ref(ext_a)
+    g.set_addr(p_a, ext_a)
+    g.launch(ctx=ctx_b)
+    del ext_a
+    gc.collect()
+    assert state["graph_launches"] == 1
+    assert ext_ref() is not None, "External tensor bound to PatchParam was GC'd while launch in flight!"
+
+    # Synchronize & release graph -> external tensor is freed cleanly!
+    g.set_addr(p_a, a)
+    ctx_b.synchronize()
+    gc.collect()
+    assert ext_ref() is None
+
+    g.close()
+    w.end_forward()
+    ctx_b.close()
+    ctx.close()
+    ctx_other.close()

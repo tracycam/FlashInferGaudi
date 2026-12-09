@@ -13,8 +13,25 @@ FIG_ERR_INVALID_ARG = -1
 FIG_ERR_RUNTIME = -2
 FIG_ERR_UNSUPPORTED = -3
 
+FIG_DTYPE_BF16 = 0
+FIG_DTYPE_FP32 = 1
+FIG_DTYPE_INT32 = 2
+FIG_DTYPE_UINT8 = 3
+
 FIG_KV_NHD = 0
 FIG_KV_HND = 1
+
+FIG_DELTA_DECAY_SCALAR = 0
+FIG_DELTA_DECAY_PER_KEY = 1
+
+
+class FigAddr(ctypes.Structure):
+    _fields_ = [
+        ("addr", ctypes.c_uint64),
+        ("graph_id", ctypes.c_uint64),
+        ("patch_id", ctypes.c_uint32),
+        ("patch_offset", ctypes.c_int64),
+    ]
 
 
 class FigPlanRequest(ctypes.Structure):
@@ -65,6 +82,88 @@ class FigPlanSummary(ctypes.Structure):
     ]
 
 
+class FigGraphStats(ctypes.Structure):
+    _fields_ = [
+        ("num_mme_ops", ctypes.c_uint64),
+        ("num_tpc_ops", ctypes.c_uint64),
+        ("num_edma_ops", ctypes.c_uint64),
+        ("num_virtual_sob_waits", ctypes.c_uint64),
+        ("immutable_blob_bytes", ctypes.c_uint64),
+        ("patched_blob_bytes", ctypes.c_uint64),
+        ("peak_capture_sram_bytes", ctypes.c_uint64),
+    ]
+
+
+class FigGemmParams(ctypes.Structure):
+    _fields_ = [
+        ("a", FigAddr),
+        ("b", FigAddr),
+        ("c", FigAddr),
+        ("m", ctypes.c_uint32),
+        ("n", ctypes.c_uint32),
+        ("k", ctypes.c_uint32),
+        ("dtype_in", ctypes.c_uint32),
+        ("dtype_out", ctypes.c_uint32),
+        ("trans_b", ctypes.c_uint32),
+        ("accumulate", ctypes.c_uint32),
+        ("batch", ctypes.c_uint32),
+        ("lda", ctypes.c_uint32),
+        ("ldb", ctypes.c_uint32),
+        ("ldc", ctypes.c_uint32),
+        ("stride_a", ctypes.c_int64),
+        ("stride_b", ctypes.c_int64),
+        ("stride_c", ctypes.c_int64),
+    ]
+
+
+class FigCausalConv1dConfig(ctypes.Structure):
+    _fields_ = [
+        ("dim", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("state_len", ctypes.c_uint32),
+        ("num_slots", ctypes.c_uint32),
+        ("apply_silu", ctypes.c_uint32),
+        ("pad_slot_id", ctypes.c_int32),
+        ("weight_dtype", ctypes.c_uint32),
+    ]
+
+
+class FigDeltaRuleConfig(ctypes.Structure):
+    _fields_ = [
+        ("num_k_heads", ctypes.c_uint32),
+        ("num_v_heads", ctypes.c_uint32),
+        ("head_k_dim", ctypes.c_uint32),
+        ("head_v_dim", ctypes.c_uint32),
+        ("num_slots", ctypes.c_uint32),
+        ("decay_mode", ctypes.c_uint32),
+        ("state_dtype", ctypes.c_uint32),
+        ("l2_norm_qk", ctypes.c_uint32),
+        ("has_q_scale", ctypes.c_uint32),
+        ("q_scale", ctypes.c_float),
+        ("pad_slot_id", ctypes.c_int32),
+    ]
+
+
+class FigDeltaWyPlanInfo(ctypes.Structure):
+    _fields_ = [
+        ("num_tokens", ctypes.c_uint32),
+        ("batch_size", ctypes.c_uint32),
+        ("gqa_ratio", ctypes.c_uint32),
+        ("num_chunks", ctypes.c_uint32),
+        ("use_mme_scan", ctypes.c_uint32),
+        ("stripe_k_heads", ctypes.c_uint32),
+        ("stripe_v_heads", ctypes.c_uint32),
+        ("stripe_chunks", ctypes.c_uint32),
+        ("num_head_stripes", ctypes.c_uint32),
+        ("num_chunk_stripes", ctypes.c_uint32),
+        ("total_stripes", ctypes.c_uint32),
+        ("sram_workspace_bytes", ctypes.c_uint64),
+        ("total_tpc_ops", ctypes.c_uint64),
+        ("total_mme_ops", ctypes.c_uint64),
+        ("fits_graph_budget", ctypes.c_uint32),
+    ]
+
+
 _LIB: Optional[ctypes.CDLL] = None
 
 
@@ -100,6 +199,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     u32 = ctypes.c_uint32
     u64 = ctypes.c_uint64
     i32 = ctypes.c_int32
+    f32 = ctypes.c_float
     sz = ctypes.c_size_t
     cstr = ctypes.c_char_p
 
@@ -130,12 +230,33 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.fig_build_append_slots.restype = i32
 
+    lib.fig_delta_rule_wy_plan_query.argtypes = [
+        ctypes.POINTER(FigDeltaRuleConfig),
+        u32,
+        u32,
+        u64,
+        ctypes.POINTER(FigDeltaWyPlanInfo),
+    ]
+    lib.fig_delta_rule_wy_plan_query.restype = i32
+
     if lib.fig_has_device_support() == 1:
         lib.fig_context_create.argtypes = [u32, cstr, cstr, cstr, pvp]
         lib.fig_context_create.restype = i32
 
+        lib.fig_context_retain.argtypes = [vp, pvp]
+        lib.fig_context_retain.restype = i32
+
         lib.fig_context_destroy.argtypes = [vp]
         lib.fig_context_destroy.restype = None
+
+        lib.fig_context_id.argtypes = [vp]
+        lib.fig_context_id.restype = u64
+
+        lib.fig_context_module_id.argtypes = [vp]
+        lib.fig_context_module_id.restype = u32
+
+        lib.fig_context_handle_count.argtypes = [vp]
+        lib.fig_context_handle_count.restype = u32
 
         lib.fig_context_sync.argtypes = [vp]
         lib.fig_context_sync.restype = i32
@@ -148,6 +269,24 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
         lib.fig_context_sram_capacity.argtypes = [vp]
         lib.fig_context_sram_capacity.restype = u64
+
+        lib.fig_context_sram_used.argtypes = [vp]
+        lib.fig_context_sram_used.restype = u64
+
+        lib.fig_context_hbm_allocated_bytes.argtypes = [vp]
+        lib.fig_context_hbm_allocated_bytes.restype = u64
+
+        lib.fig_context_hbm_peak_bytes.argtypes = [vp]
+        lib.fig_context_hbm_peak_bytes.restype = u64
+
+        lib.fig_context_is_capturing.argtypes = [vp]
+        lib.fig_context_is_capturing.restype = i32
+
+        lib.fig_context_captured_tpc_ops.argtypes = [vp]
+        lib.fig_context_captured_tpc_ops.restype = u64
+
+        lib.fig_context_captured_mme_ops.argtypes = [vp]
+        lib.fig_context_captured_mme_ops.restype = u64
 
         lib.fig_buffer_alloc.argtypes = [vp, sz, pvp]
         lib.fig_buffer_alloc.restype = i32
@@ -180,11 +319,23 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.fig_compiled_plan_create.restype = i32
 
+        lib.fig_compiled_plan_update.argtypes = [
+            vp,
+            ctypes.POINTER(FigPlanRequest),
+            sz,
+            ctypes.POINTER(FigPlanSummary),
+            pu32,
+        ]
+        lib.fig_compiled_plan_update.restype = i32
+
         lib.fig_compiled_plan_wait.argtypes = [vp]
         lib.fig_compiled_plan_wait.restype = i32
 
         lib.fig_compiled_plan_run.argtypes = [vp, u64, u64, u64, u64]
         lib.fig_compiled_plan_run.restype = i32
+
+        lib.fig_compiled_plan_record.argtypes = [vp, FigAddr, FigAddr, FigAddr, FigAddr]
+        lib.fig_compiled_plan_record.restype = i32
 
         lib.fig_compiled_plan_destroy.argtypes = [vp]
         lib.fig_compiled_plan_destroy.restype = None
@@ -198,6 +349,94 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             vp, u64, u64, u64, u32, u64, u64, u32, u32, u32, u32, u32,
         ]
         lib.fig_append_paged_kv_dev_slots.restype = i32
+
+        lib.fig_capture_begin.argtypes = [vp]
+        lib.fig_capture_begin.restype = i32
+
+        lib.fig_capture_param_addr.argtypes = [vp, u64, ctypes.POINTER(FigAddr)]
+        lib.fig_capture_param_addr.restype = i32
+
+        lib.fig_capture_end.argtypes = [vp, pvp]
+        lib.fig_capture_end.restype = i32
+
+        lib.fig_capture_abort.argtypes = [vp]
+        lib.fig_capture_abort.restype = None
+
+        lib.fig_graph_set_addr.argtypes = [vp, FigAddr, u64]
+        lib.fig_graph_set_addr.restype = i32
+
+        lib.fig_graph_launch.argtypes = [vp, vp]
+        lib.fig_graph_launch.restype = i32
+
+        lib.fig_graph_stats.argtypes = [vp, ctypes.POINTER(FigGraphStats)]
+        lib.fig_graph_stats.restype = i32
+
+        lib.fig_graph_destroy.argtypes = [vp]
+        lib.fig_graph_destroy.restype = None
+
+        lib.fig_gemm.argtypes = [vp, ctypes.POINTER(FigGemmParams)]
+        lib.fig_gemm.restype = i32
+
+        lib.fig_edma_copy_2d.argtypes = [vp, FigAddr, FigAddr, u32, u32, u32, u32]
+        lib.fig_edma_copy_2d.restype = i32
+
+        lib.fig_causal_conv1d_prefill.argtypes = [
+            vp,
+            ctypes.POINTER(FigCausalConv1dConfig),
+            FigAddr, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32, u32,
+        ]
+        lib.fig_causal_conv1d_prefill.restype = i32
+
+        lib.fig_causal_conv1d_update.argtypes = [
+            vp,
+            ctypes.POINTER(FigCausalConv1dConfig),
+            FigAddr, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32,
+        ]
+        lib.fig_causal_conv1d_update.restype = i32
+
+        lib.fig_delta_rule_prepare_gates.argtypes = [
+            vp, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32, u32, u32, u32,
+        ]
+        lib.fig_delta_rule_prepare_gates.restype = i32
+
+        lib.fig_delta_rule_recurrent.argtypes = [
+            vp,
+            ctypes.POINTER(FigDeltaRuleConfig),
+            FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32, u32,
+        ]
+        lib.fig_delta_rule_recurrent.restype = i32
+
+        lib.fig_delta_rule_prefill_wy.argtypes = [
+            vp,
+            ctypes.POINTER(FigDeltaRuleConfig),
+            FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32, u32,
+        ]
+        lib.fig_delta_rule_prefill_wy.restype = i32
+
+        lib.fig_rms_norm_gated.argtypes = [
+            vp, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32, u32, f32, u32, u32, u32,
+        ]
+        lib.fig_rms_norm_gated.restype = i32
+
+        lib.fig_rms_norm.argtypes = [
+            vp, FigAddr, FigAddr, FigAddr,
+            u32, u32, f32, f32,
+        ]
+        lib.fig_rms_norm.restype = i32
+
+        lib.fig_residual_add.argtypes = [
+            vp, FigAddr, FigAddr, FigAddr,
+            u32, u32, u32,
+        ]
+        lib.fig_residual_add.restype = i32
 
 
 def get_lib() -> ctypes.CDLL:

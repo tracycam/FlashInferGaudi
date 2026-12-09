@@ -39,6 +39,7 @@ if(FLASHINFER_GAUDI_BUILD_DEVICE)
   add_library(flashinfer_gaudi SHARED
     csrc/flashinfer_gaudi_plan.cpp
     csrc/flashinfer_gaudi_device.cpp
+    csrc/flashinfer_gaudi_ops.cpp
   )
   target_compile_definitions(flashinfer_gaudi PRIVATE FLASHINFER_GAUDI_WITH_DEVICE=1)
   target_include_directories(flashinfer_gaudi PRIVATE
@@ -70,6 +71,7 @@ else()
     csrc/flashinfer_gaudi_plan.cpp
     "${GAUDIRT_SOURCE_DIR}/src/mme_desc.cpp"
     "${GAUDIRT_SOURCE_DIR}/src/ops/attention_plan.cpp"
+    "${GAUDIRT_SOURCE_DIR}/src/ops/linear_attn_plan.cpp"
   )
   target_include_directories(flashinfer_gaudi PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc"

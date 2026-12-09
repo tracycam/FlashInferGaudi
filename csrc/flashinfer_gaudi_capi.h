@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure C11 ABI for FlashInferGaudi (L3 thin binding over GaudiRT v2.0 L0/L2).
+// Pure C11 ABI for FlashInferGaudi (L3a shared native execution context & thin binding
+// over GaudiRT v2.0 L0/L1/L2).
 // Strictly self-contained C11 header depending only on <stddef.h> and <stdint.h>.
 #ifndef FLASHINFER_GAUDI_CAPI_H_
 #define FLASHINFER_GAUDI_CAPI_H_
@@ -18,10 +19,32 @@ typedef enum fig_status_t {
   FIG_ERR_UNSUPPORTED = -3,
 } fig_status_t;
 
+typedef enum fig_dtype_t {
+  FIG_DTYPE_BF16 = 0,
+  FIG_DTYPE_FP32 = 1,
+  FIG_DTYPE_INT32 = 2,
+  FIG_DTYPE_UINT8 = 3,
+} fig_dtype_t;
+
 typedef enum fig_kv_layout_t {
   FIG_KV_NHD = 0,  // [num_pages, page_size, num_kv_heads, head_dim]
   FIG_KV_HND = 1,  // [num_pages, num_kv_heads, page_size, head_dim]
 } fig_kv_layout_t;
+
+typedef enum fig_delta_decay_mode_t {
+  FIG_DELTA_DECAY_SCALAR = 0,  // GDN: log_decay [num_tokens, num_v_heads] FP32
+  FIG_DELTA_DECAY_PER_KEY = 1, // KDA: log_decay [num_tokens, num_v_heads, head_k_dim] FP32
+} fig_delta_decay_mode_t;
+
+// Device address reference mirroring gaudirt::AddrRef:
+//   - Fixed device address : patch_id == 0, graph_id == 0, patch_offset == 0, addr == dev_ptr (0 = absent)
+//   - Patchable graph slot : patch_id > 0, graph_id > 0, patch_offset == byte offset from patched base
+typedef struct fig_addr_t {
+  uint64_t addr;
+  uint64_t graph_id;
+  uint32_t patch_id;
+  int64_t patch_offset;
+} fig_addr_t;
 
 typedef struct fig_plan_request_t {
   const int32_t* qo_indptr;               // [batch_size + 1]
@@ -67,10 +90,83 @@ typedef struct fig_plan_summary_t {
   float effective_sm_scale;
 } fig_plan_summary_t;
 
+typedef struct fig_graph_stats_t {
+  uint64_t num_mme_ops;
+  uint64_t num_tpc_ops;
+  uint64_t num_edma_ops;
+  uint64_t num_virtual_sob_waits;
+  uint64_t immutable_blob_bytes;
+  uint64_t patched_blob_bytes;
+  uint64_t peak_capture_sram_bytes;
+} fig_graph_stats_t;
+
+typedef struct fig_gemm_params_t {
+  fig_addr_t a;
+  fig_addr_t b;
+  fig_addr_t c;
+  uint32_t m;
+  uint32_t n;
+  uint32_t k;
+  uint32_t dtype_in;    // FIG_DTYPE_BF16 or FIG_DTYPE_FP32
+  uint32_t dtype_out;   // FIG_DTYPE_BF16 or FIG_DTYPE_FP32
+  uint32_t trans_b;     // 0 or 1
+  uint32_t accumulate;  // 0 or 1
+  uint32_t batch;       // >= 1
+  uint32_t lda;         // 0 = contiguous default (elements)
+  uint32_t ldb;         // 0 = contiguous default (elements)
+  uint32_t ldc;         // 0 = contiguous default (elements)
+  int64_t stride_a;     // < 0 = contiguous default, 0 = broadcast, > 0 = strided (elements)
+  int64_t stride_b;
+  int64_t stride_c;
+} fig_gemm_params_t;
+
+typedef struct fig_causal_conv1d_config_t {
+  uint32_t dim;
+  uint32_t width;
+  uint32_t state_len;
+  uint32_t num_slots;
+  uint32_t apply_silu;    // 0 or 1
+  int32_t pad_slot_id;
+  uint32_t weight_dtype;  // FIG_DTYPE_BF16 or FIG_DTYPE_FP32
+} fig_causal_conv1d_config_t;
+
+typedef struct fig_delta_rule_config_t {
+  uint32_t num_k_heads;
+  uint32_t num_v_heads;
+  uint32_t head_k_dim;
+  uint32_t head_v_dim;
+  uint32_t num_slots;
+  uint32_t decay_mode;   // fig_delta_decay_mode_t
+  uint32_t state_dtype;  // FIG_DTYPE_FP32 or FIG_DTYPE_BF16
+  uint32_t l2_norm_qk;   // 0 or 1
+  uint32_t has_q_scale;  // 0 = auto 1/sqrt(head_k_dim); 1 = explicit q_scale
+  float q_scale;
+  int32_t pad_slot_id;
+} fig_delta_rule_config_t;
+
+typedef struct fig_delta_wy_plan_info_t {
+  uint32_t num_tokens;
+  uint32_t batch_size;
+  uint32_t gqa_ratio;
+  uint32_t num_chunks;
+  uint32_t use_mme_scan;
+  uint32_t stripe_k_heads;
+  uint32_t stripe_v_heads;
+  uint32_t stripe_chunks;
+  uint32_t num_head_stripes;
+  uint32_t num_chunk_stripes;
+  uint32_t total_stripes;
+  uint64_t sram_workspace_bytes;
+  uint64_t total_tpc_ops;
+  uint64_t total_mme_ops;
+  uint32_t fits_graph_budget;
+} fig_delta_wy_plan_info_t;
+
 typedef struct fig_host_plan_t fig_host_plan_t;
 typedef struct fig_context_t fig_context_t;
 typedef struct fig_buffer_t fig_buffer_t;
 typedef struct fig_compiled_plan_t fig_compiled_plan_t;
+typedef struct fig_graph_t fig_graph_t;
 
 // Returns 1 if compiled with Gaudi2 device support, 0 for pure-host planning builds.
 int32_t fig_has_device_support(void);
@@ -110,8 +206,17 @@ int32_t fig_build_append_slots(uint32_t batch_size,
                                uint32_t kv_layout,
                                int32_t* out_slots);
 
+// Pure-host query of GaudiRT DeltaRule Scalar WY chunked prefill plan (SRAM & op budgets).
+// Pass sram_capacity_bytes == 0 to use the default 48 MiB SRAM capacity.
+int32_t fig_delta_rule_wy_plan_query(const fig_delta_rule_config_t* cfg,
+                                     uint32_t num_tokens,
+                                     uint32_t batch_size,
+                                     uint64_t sram_capacity_bytes,
+                                     fig_delta_wy_plan_info_t* out_info);
+
 // =============================================================================
-// Single-Card Gaudi2 Execution API (available when fig_has_device_support() == 1)
+// Single-Card Gaudi2 Shared Native Context & Execution API
+// (available when fig_has_device_support() == 1)
 // =============================================================================
 
 int32_t fig_context_create(uint32_t module_id,
@@ -120,7 +225,16 @@ int32_t fig_context_create(uint32_t module_id,
                            const char* cache_dir,
                            fig_context_t** out_ctx);
 
+// Retains an additional shared handle to the exact same native Device, Compute Stream,
+// KernelCache, SramArena, and buffer lifetime registry (for zero-copy peer frontend interop).
+int32_t fig_context_retain(fig_context_t* ctx, fig_context_t** out_ctx);
+
+// Releases one handle; drains the Compute Stream only when the final context handle closes.
 void fig_context_destroy(fig_context_t* ctx);
+
+uint64_t fig_context_id(const fig_context_t* ctx);
+uint32_t fig_context_module_id(const fig_context_t* ctx);
+uint32_t fig_context_handle_count(const fig_context_t* ctx);
 
 int32_t fig_context_sync(fig_context_t* ctx);
 
@@ -129,6 +243,13 @@ uint64_t fig_context_last_submit_seq(const fig_context_t* ctx);
 uint64_t fig_context_poll_completed_seq(fig_context_t* ctx);
 
 uint64_t fig_context_sram_capacity(const fig_context_t* ctx);
+uint64_t fig_context_sram_used(const fig_context_t* ctx);
+uint64_t fig_context_hbm_allocated_bytes(const fig_context_t* ctx);
+uint64_t fig_context_hbm_peak_bytes(const fig_context_t* ctx);
+
+int32_t fig_context_is_capturing(const fig_context_t* ctx);
+uint64_t fig_context_captured_tpc_ops(const fig_context_t* ctx);
+uint64_t fig_context_captured_mme_ops(const fig_context_t* ctx);
 
 int32_t fig_buffer_alloc(fig_context_t* ctx, size_t bytes, fig_buffer_t** out_buf);
 
@@ -147,16 +268,31 @@ int32_t fig_copy_d2h(fig_context_t* ctx, void* dst, uint64_t src_addr, size_t by
 
 int32_t fig_memset_u32(fig_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes);
 
+// =============================================================================
+// Paged Attention Compiled Plan (Metadata-Only Reuse + Composable Capture)
+// =============================================================================
+
 // Compiles a FlashInfer paged-attention batch into 1..N GraphExec segments and uploads
 // flat_gather_indices ONCE into [workspace_addr, workspace_addr + gather_index_bytes).
-// Each live compiled plan exclusively owns its claimed workspace byte interval; overlapping
-// an active plan's workspace interval fails fast with FIG_ERR_INVALID_ARG until that plan is destroyed.
+// Each live compiled plan exclusively owns its claimed workspace byte interval.
 int32_t fig_compiled_plan_create(fig_context_t* ctx,
                                  const fig_plan_request_t* req,
                                  uint64_t workspace_addr,
                                  size_t workspace_bytes,
                                  fig_compiled_plan_t** out_plan,
                                  fig_plan_summary_t* out_summary);
+
+// Updates an existing compiled plan in place at the same workspace base address.
+// When only physical page IDs change (same topology, shapes, config, and max_slots),
+// waits for prior in-flight uses, uploads only the new flat_gather_indices, and REUSES
+// the compiled GraphExec without recompilation (*out_reused_graph = 1).
+// When topology or capacities change, compiles the replacement first (strong exception
+// safety), swaps atomically, and sets *out_reused_graph = 0.
+int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
+                                 const fig_plan_request_t* req,
+                                 size_t workspace_bytes,
+                                 fig_plan_summary_t* out_summary,
+                                 uint32_t* out_reused_graph);
 
 // Waits for any in-flight run() of `plan` to complete.
 int32_t fig_compiled_plan_wait(fig_compiled_plan_t* plan);
@@ -167,6 +303,15 @@ int32_t fig_compiled_plan_run(fig_compiled_plan_t* plan,
                               uint64_t k_cache_addr,
                               uint64_t v_cache_addr,
                               uint64_t out_addr);
+
+// Records a single-segment paged-attention plan flatly into the active outer capture
+// via L2 batch_paged_attention_sram (supports fixed addresses and PatchSlots).
+// Multi-segment plans (>1 GraphExec segment) return FIG_ERR_UNSUPPORTED.
+int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
+                                 fig_addr_t q_addr,
+                                 fig_addr_t k_cache_addr,
+                                 fig_addr_t v_cache_addr,
+                                 fig_addr_t out_addr);
 
 // Waits for any in-flight run() of `plan` before releasing its exclusive workspace claim.
 void fig_compiled_plan_destroy(fig_compiled_plan_t* plan);
@@ -198,6 +343,138 @@ int32_t fig_append_paged_kv_dev_slots(fig_context_t* ctx,
                                       uint32_t max_num_pages,
                                       uint32_t page_size,
                                       uint32_t kv_layout);
+
+// =============================================================================
+// Composable Outer Single-Graph Capture & Replay
+// =============================================================================
+
+int32_t fig_capture_begin(fig_context_t* ctx);
+
+int32_t fig_capture_param_addr(fig_context_t* ctx,
+                               uint64_t initial_addr,
+                               fig_addr_t* out_param);
+
+int32_t fig_capture_end(fig_context_t* ctx, fig_graph_t** out_graph);
+
+void fig_capture_abort(fig_context_t* ctx);
+
+int32_t fig_graph_set_addr(fig_graph_t* graph,
+                           fig_addr_t param,
+                           uint64_t new_addr);
+
+int32_t fig_graph_launch(fig_context_t* ctx, fig_graph_t* graph);
+
+int32_t fig_graph_stats(const fig_graph_t* graph, fig_graph_stats_t* out_stats);
+
+void fig_graph_destroy(fig_graph_t* graph);
+
+// =============================================================================
+// Demand-Driven Composable L1/L2 Ops (work identically in Eager & Capture)
+// =============================================================================
+
+int32_t fig_gemm(fig_context_t* ctx, const fig_gemm_params_t* params);
+
+int32_t fig_edma_copy_2d(fig_context_t* ctx,
+                         fig_addr_t dst,
+                         fig_addr_t src,
+                         uint32_t row_bytes,
+                         uint32_t rows,
+                         uint32_t dst_stride,
+                         uint32_t src_stride);
+
+int32_t fig_causal_conv1d_prefill(fig_context_t* ctx,
+                                  const fig_causal_conv1d_config_t* cfg,
+                                  fig_addr_t x,
+                                  fig_addr_t weight,
+                                  fig_addr_t bias,
+                                  fig_addr_t query_start_loc,
+                                  fig_addr_t cache_indices,
+                                  fig_addr_t has_initial_state,
+                                  fig_addr_t conv_state,
+                                  fig_addr_t out,
+                                  uint32_t num_tokens,
+                                  uint32_t batch_size);
+
+int32_t fig_causal_conv1d_update(fig_context_t* ctx,
+                                 const fig_causal_conv1d_config_t* cfg,
+                                 fig_addr_t x,
+                                 fig_addr_t weight,
+                                 fig_addr_t bias,
+                                 fig_addr_t state_indices,
+                                 fig_addr_t conv_state,
+                                 fig_addr_t out,
+                                 uint32_t batch_size);
+
+int32_t fig_delta_rule_prepare_gates(fig_context_t* ctx,
+                                     fig_addr_t a_raw,
+                                     fig_addr_t b_raw,
+                                     fig_addr_t a_log,
+                                     fig_addr_t dt_bias,
+                                     fig_addr_t out_log_decay,
+                                     fig_addr_t out_beta,
+                                     uint32_t num_tokens,
+                                     uint32_t num_v_heads,
+                                     uint32_t raw_dtype,
+                                     uint32_t param_dtype);
+
+int32_t fig_delta_rule_recurrent(fig_context_t* ctx,
+                                 const fig_delta_rule_config_t* cfg,
+                                 fig_addr_t q,
+                                 fig_addr_t k,
+                                 fig_addr_t v,
+                                 fig_addr_t log_decay,
+                                 fig_addr_t beta,
+                                 fig_addr_t query_start_loc,
+                                 fig_addr_t cache_indices,
+                                 fig_addr_t has_initial_state,
+                                 fig_addr_t ssm_state,
+                                 fig_addr_t out,
+                                 uint32_t num_tokens,
+                                 uint32_t batch_size);
+
+int32_t fig_delta_rule_prefill_wy(fig_context_t* ctx,
+                                  const fig_delta_rule_config_t* cfg,
+                                  fig_addr_t q,
+                                  fig_addr_t k,
+                                  fig_addr_t v,
+                                  fig_addr_t log_decay,
+                                  fig_addr_t beta,
+                                  fig_addr_t query_start_loc,
+                                  fig_addr_t cache_indices,
+                                  fig_addr_t has_initial_state,
+                                  fig_addr_t ssm_state,
+                                  fig_addr_t out,
+                                  uint32_t num_tokens,
+                                  uint32_t batch_size);
+
+int32_t fig_rms_norm_gated(fig_context_t* ctx,
+                           fig_addr_t x,
+                           fig_addr_t gate,
+                           fig_addr_t gamma,
+                           fig_addr_t out,
+                           uint32_t rows,
+                           uint32_t cols,
+                           float eps,
+                           uint32_t sigmoid_gate,
+                           uint32_t norm_before_gate,
+                           uint32_t gamma_f32);
+
+int32_t fig_rms_norm(fig_context_t* ctx,
+                     fig_addr_t x,
+                     fig_addr_t gamma,
+                     fig_addr_t out,
+                     uint32_t rows,
+                     uint32_t cols,
+                     float eps,
+                     float weight_offset);
+
+int32_t fig_residual_add(fig_context_t* ctx,
+                         fig_addr_t a,
+                         fig_addr_t b,
+                         fig_addr_t out,
+                         uint32_t rows,
+                         uint32_t cols,
+                         uint32_t dtype);
 
 #ifdef __cplusplus
 }  // extern "C"

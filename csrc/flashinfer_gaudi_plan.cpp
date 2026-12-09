@@ -120,11 +120,65 @@ void set_last_error(const std::string& msg) noexcept {
 
 int32_t translate_exception(const std::exception& e) noexcept {
   set_last_error(e.what());
+  if (dynamic_cast<const UnsupportedError*>(&e) != nullptr) {
+    return FIG_ERR_UNSUPPORTED;
+  }
   if (dynamic_cast<const std::invalid_argument*>(&e) != nullptr ||
       dynamic_cast<const std::out_of_range*>(&e) != nullptr) {
     return FIG_ERR_INVALID_ARG;
   }
   return FIG_ERR_RUNTIME;
+}
+
+gaudirt::DType parse_fig_dtype(uint32_t dt, const char* op_name) {
+  switch (dt) {
+    case FIG_DTYPE_BF16:
+      return gaudirt::DType::BF16;
+    case FIG_DTYPE_FP32:
+      return gaudirt::DType::FP32;
+    case FIG_DTYPE_INT32:
+      return gaudirt::DType::INT32;
+    case FIG_DTYPE_UINT8:
+      return gaudirt::DType::UINT8;
+    default:
+      throw std::invalid_argument(std::string(op_name) + ": unsupported fig_dtype_t value");
+  }
+}
+
+gaudirt::ops::DeltaRuleConfig parse_delta_rule_config(
+    const fig_delta_rule_config_t& cfg, const char* op_name) {
+  gaudirt::ops::DeltaRuleConfig out{};
+  out.num_k_heads = cfg.num_k_heads;
+  out.num_v_heads = cfg.num_v_heads;
+  out.head_k_dim = cfg.head_k_dim;
+  out.head_v_dim = cfg.head_v_dim;
+  out.num_slots = cfg.num_slots;
+  if (cfg.decay_mode == FIG_DELTA_DECAY_SCALAR) {
+    out.decay_mode = gaudirt::ops::DeltaDecayMode::Scalar;
+  } else if (cfg.decay_mode == FIG_DELTA_DECAY_PER_KEY) {
+    out.decay_mode = gaudirt::ops::DeltaDecayMode::PerKey;
+  } else {
+    throw std::invalid_argument(std::string(op_name) + ": invalid decay_mode");
+  }
+  out.state_dtype = parse_fig_dtype(cfg.state_dtype, op_name);
+  if (out.state_dtype != gaudirt::DType::FP32 && out.state_dtype != gaudirt::DType::BF16) {
+    throw std::invalid_argument(std::string(op_name) + ": state_dtype must be FP32 or BF16");
+  }
+  if (cfg.l2_norm_qk != 0u && cfg.l2_norm_qk != 1u) {
+    throw std::invalid_argument(std::string(op_name) + ": l2_norm_qk must be 0 or 1");
+  }
+  out.l2_norm_qk = (cfg.l2_norm_qk == 1u);
+  if (cfg.has_q_scale != 0u && cfg.has_q_scale != 1u) {
+    throw std::invalid_argument(std::string(op_name) + ": has_q_scale must be 0 or 1");
+  }
+  if (cfg.has_q_scale == 1u) {
+    if (!std::isfinite(cfg.q_scale)) {
+      throw std::invalid_argument(std::string(op_name) + ": q_scale must be finite");
+    }
+    out.q_scale = cfg.q_scale;
+  }
+  out.pad_slot_id = cfg.pad_slot_id;
+  return out;
 }
 
 BuiltBatchPlan build_batch_plan(const fig_plan_request_t& req,
@@ -488,6 +542,45 @@ int32_t fig_build_append_slots(uint32_t batch_size,
           : (u_phys * page_size + off);
       out_slots[t] = static_cast<int32_t>(slot_val);
     }
+    return FIG_OK;
+  } catch (const std::exception& e) {
+    return flashinfer_gaudi::detail::translate_exception(e);
+  }
+}
+
+int32_t fig_delta_rule_wy_plan_query(const fig_delta_rule_config_t* cfg,
+                                     uint32_t num_tokens,
+                                     uint32_t batch_size,
+                                     uint64_t sram_capacity_bytes,
+                                     fig_delta_wy_plan_info_t* out_info) {
+  flashinfer_gaudi::detail::clear_last_error();
+  if (!cfg || !out_info) {
+    flashinfer_gaudi::detail::set_last_error("fig_delta_rule_wy_plan_query: null argument");
+    return FIG_ERR_INVALID_ARG;
+  }
+  try {
+    const auto dcfg = flashinfer_gaudi::detail::parse_delta_rule_config(
+        *cfg, "fig_delta_rule_wy_plan_query");
+    const size_t sram_cap =
+        (sram_capacity_bytes > 0ull)
+            ? static_cast<size_t>(sram_capacity_bytes)
+            : static_cast<size_t>(flashinfer_gaudi::detail::kDefaultSramBytes);
+    const auto plan = gaudirt::ops::DeltaRulePlan::plan(dcfg, num_tokens, batch_size, sram_cap);
+    out_info->num_tokens = plan.num_tokens;
+    out_info->batch_size = plan.batch_size;
+    out_info->gqa_ratio = plan.gqa_ratio;
+    out_info->num_chunks = plan.num_chunks;
+    out_info->use_mme_scan = plan.use_mme_scan ? 1u : 0u;
+    out_info->stripe_k_heads = plan.stripe_k_heads;
+    out_info->stripe_v_heads = plan.stripe_v_heads;
+    out_info->stripe_chunks = plan.stripe_chunks;
+    out_info->num_head_stripes = plan.num_head_stripes;
+    out_info->num_chunk_stripes = plan.num_chunk_stripes;
+    out_info->total_stripes = plan.total_stripes;
+    out_info->sram_workspace_bytes = static_cast<uint64_t>(plan.sram_workspace_bytes);
+    out_info->total_tpc_ops = static_cast<uint64_t>(plan.total_tpc_ops);
+    out_info->total_mme_ops = static_cast<uint64_t>(plan.total_mme_ops);
+    out_info->fits_graph_budget = plan.fits_graph_budget ? 1u : 0u;
     return FIG_OK;
   } catch (const std::exception& e) {
     return flashinfer_gaudi::detail::translate_exception(e);

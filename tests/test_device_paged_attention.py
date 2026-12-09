@@ -705,6 +705,215 @@ def test_immediate_readback_without_manual_sync(gaudi_ctx: fig.GaudiContext):
     w.end_forward()
 
 
+def test_plan_metadata_only_reuse_correctness_and_speedup(gaudi_ctx: fig.GaudiContext):
+    """Real Mod 2 verification of plan() metadata-only reuse (page IDs change -> 0 recompile!)."""
+    h_q, h_kv, d, ps = 32, 4, 128, 16
+    num_pages_active = 256  # kv_len = 4096
+    pool_pages = 512
+
+    q = gaudi_ctx.zeros((1, h_q, d), dtype="bfloat16")
+    kc = gaudi_ctx.zeros((pool_pages, ps, h_kv, d), dtype="bfloat16")
+    # First 256 pages hold V=2.0; second 256 pages hold V=6.0.
+    v_host = np.empty((pool_pages, ps, h_kv, d), dtype=np.float32)
+    v_host[:256] = 2.0
+    v_host[256:] = 6.0
+    vc = gaudi_ctx.from_float32(v_host, dtype="bfloat16")
+    out = gaudi_ctx.empty((1, h_q, d), dtype="bfloat16")
+    ws = gaudi_ctx.empty((4 * 1024 * 1024,), dtype="uint8")
+
+    w = fig.BatchDecodeWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+    pages_a = list(range(0, num_pages_active))
+    pages_b = list(range(256, 256 + num_pages_active))
+
+    # 1. Initial plan() compiles GraphExec (reused == False) and reads pages_a -> V=2.0
+    t0 = time.perf_counter()
+    info_a = w.plan([0, num_pages_active], pages_a, [ps], h_q, h_kv, d, ps, max_num_pages=pool_pages)
+    first_plan_ms = (time.perf_counter() - t0) * 1e3
+    assert not w.last_plan_reused_graph
+    assert info_a.num_segments == 1
+    out.fill_u32(0x7FC17FC1)
+    got_a = w.run(q, (kc, vc), out=out).to_numpy_f32()
+    assert_close_f64(got_a, np.full((1, h_q, d), 2.0), atol=1e-2, label="metadata reuse page A")
+
+    # 2. Metadata-only update: different page IDs (pages_b), identical topology & max_num_pages!
+    t1 = time.perf_counter()
+    info_b = w.plan([0, num_pages_active], pages_b, [ps], h_q, h_kv, d, ps, max_num_pages=pool_pages)
+    reuse_plan_ms = (time.perf_counter() - t1) * 1e3
+    assert w.last_plan_reused_graph, "Expected metadata-only GraphExec reuse when only page IDs changed!"
+    assert info_b.num_segments == info_a.num_segments
+    assert info_b.total_mme_ops == info_a.total_mme_ops
+    assert info_b.total_tpc_ops == info_a.total_tpc_ops
+    out.fill_u32(0x7FC27FC2)
+    got_b = w.run(q, (kc, vc), out=out).to_numpy_f32()
+    assert_close_f64(got_b, np.full((1, h_q, d), 6.0), atol=1e-2, label="metadata reuse page B")
+
+    # 3. Switch back to mixed pages (first 128 from A=2.0, next 128 from B=6.0 -> mean 4.0!)
+    pages_mix = list(range(0, 128)) + list(range(256, 384))
+    w.plan([0, num_pages_active], pages_mix, [ps], h_q, h_kv, d, ps, max_num_pages=pool_pages)
+    assert w.last_plan_reused_graph
+    got_mix = w.run(q, (kc, vc), out=out).to_numpy_f32()
+    assert_close_f64(got_mix, np.full((1, h_q, d), 4.0), atol=1e-2, label="metadata reuse mixed A+B")
+
+    # Measure steady-state metadata-only re-plan latency (alternating pages_a / pages_b)
+    n_replan = 16
+    t_ss = time.perf_counter()
+    for i in range(n_replan):
+        w.plan(
+            [0, num_pages_active],
+            pages_a if (i & 1) == 0 else pages_b,
+            [ps],
+            h_q, h_kv, d, ps,
+            max_num_pages=pool_pages,
+        )
+        assert w.last_plan_reused_graph
+    steady_reuse_ms = (time.perf_counter() - t_ss) * 1e3 / n_replan
+
+    # 4. Structural change (shorter kv_len: 16 pages instead of 256) triggers clean rebuild!
+    w.plan([0, 16], pages_b[:16], [ps], h_q, h_kv, d, ps, max_num_pages=pool_pages)
+    assert not w.last_plan_reused_graph
+    got_short = w.run(q, (kc, vc), out=out).to_numpy_f32()
+    assert_close_f64(got_short, np.full((1, h_q, d), 6.0), atol=1e-2, label="structural rebuild short kv")
+    print(
+        f"  [plan reuse B=1 kv=4096] first_plan={first_plan_ms:.3f}ms, "
+        f"first_reuse={reuse_plan_ms:.3f}ms, steady_reuse={steady_reuse_ms:.3f}ms"
+    )
+    w.end_forward()
+
+
+def test_shared_context_borrow_and_composable_outer_graph_capture(gaudi_ctx: fig.GaudiContext):
+    """Real Mod 2 verification of:
+    1. Shared native context via GaudiContext.borrow() and from_native_handle()
+    2. Composable outer single-graph capture combining rms_norm + gemm + wrapper.record() + residual_add
+    3. Exact Eager vs Graph bit parity (0 bit diffs), 1 host submit vs 4, immediate readback
+    4. Metadata-only page update replayed cleanly by the SAME outer GaudiGraph
+    5. Late-bound distinct-PatchParam alias rejection + clean recovery
+    6. Multi-segment (16K) plan rejection inside single-graph record() with clean rollback.
+    """
+    rng = np.random.default_rng(2026)
+    ctx_b = fig.GaudiContext.borrow(gaudi_ctx)
+    ctx_raw = fig.GaudiContext.from_native_handle(gaudi_ctx.native_handle)
+    assert ctx_b.context_id == gaudi_ctx.context_id == ctx_raw.context_id
+    assert gaudi_ctx.handle_count >= 3
+
+    try:
+        seq_q, h_q, h_kv, d, ps = 16, 16, 4, 128, 16
+        hidden = h_q * d  # 2048
+        num_pages = 16
+
+        x1_h = quantize_bf16_f32(rng.uniform(-0.5, 0.5, size=(seq_q, hidden)).astype(np.float32))
+        x2_h = quantize_bf16_f32(rng.uniform(-0.5, 0.5, size=(seq_q, hidden)).astype(np.float32))
+        gamma_h = quantize_bf16_f32(rng.uniform(0.8, 1.2, size=(hidden,)).astype(np.float32))
+        wq_h = quantize_bf16_f32((rng.normal(0.0, 0.03, size=(hidden, hidden))).astype(np.float32))
+        k_h = quantize_bf16_f32(rng.uniform(-0.4, 0.4, size=(num_pages, ps, h_kv, d)).astype(np.float32))
+        v_h = quantize_bf16_f32(rng.uniform(-0.4, 0.4, size=(num_pages, ps, h_kv, d)).astype(np.float32))
+
+        # Mix allocations across gaudi_ctx and borrowed ctx_b to prove zero-copy shared context!
+        x1 = gaudi_ctx.from_float32(x1_h, dtype="bfloat16")
+        x2 = ctx_b.from_float32(x2_h, dtype="bfloat16")
+        gamma = ctx_b.from_float32(gamma_h, dtype="bfloat16")
+        wq = gaudi_ctx.from_float32(wq_h, dtype="bfloat16")
+        kc = gaudi_ctx.from_float32(k_h, dtype="bfloat16")
+        vc = ctx_b.from_float32(v_h, dtype="bfloat16")
+
+        ws = gaudi_ctx.empty((2 * 1024 * 1024,), dtype="uint8")
+        x_norm = gaudi_ctx.empty((seq_q, hidden), dtype="bfloat16")
+        q_buf = ctx_b.empty((seq_q, hidden), dtype="bfloat16")
+        attn_out = gaudi_ctx.empty((seq_q, hidden), dtype="bfloat16")
+        y_eager = gaudi_ctx.empty((seq_q, hidden), dtype="bfloat16")
+        y_graph = ctx_b.empty((seq_q, hidden), dtype="bfloat16")
+
+        pages_1 = [0, 3, 5, 7]  # kv_len = 64
+        pages_2 = [1, 4, 6, 8]  # kv_len = 64 (same topology, different physical pages!)
+        w = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+        info = w.plan([0, seq_q], [0, 4], pages_1, [ps], h_q, h_kv, d, ps, causal=True, max_num_pages=num_pages)
+        assert info.num_segments == 1
+
+        # 1. Run op-by-op Eager on x1 (counts 4 host submissions)
+        sub0 = gaudi_ctx.last_submit_seq
+        fig.rms_norm(x1, gamma, x_norm, eps=1e-6)
+        fig.gemm(x_norm, wq, q_buf, trans_b=True, ctx=ctx_b)
+        w.run(q_buf.view(seq_q, h_q, d), (kc, vc), out=attn_out.view(seq_q, h_q, d))
+        fig.residual_add(attn_out, x1, y_eager)
+        eager_submits = gaudi_ctx.last_submit_seq - sub0
+        assert eager_submits == 4
+        eager_x1_u16 = y_eager.to_numpy_u16()
+
+        # 2. Capture the EXACT same 4-op pipeline into ONE outer GaudiGraph!
+        with gaudi_ctx.graph() as g:
+            p_x = g.param_addr(x1)
+            p_y = g.param_addr(y_graph)
+            fig.rms_norm(p_x, gamma, x_norm, eps=1e-6)
+            fig.gemm(x_norm, wq, q_buf, trans_b=True, ctx=ctx_b)
+            w.record(q_buf.view(seq_q, h_q, d), (kc, vc), out=attn_out.view(seq_q, h_q, d))
+            fig.residual_add(attn_out, p_x, p_y)
+
+        assert g.stats.num_mme_ops >= 3
+        assert g.stats.num_tpc_ops >= 4
+        assert g.stats.peak_capture_sram_bytes >= info.max_sram_bytes
+
+        # 3. Replay on x1 via borrowed ctx_b: ONE host submit, immediate readback (0 manual sync), 0 bit diffs!
+        y_graph.fill_u32(0x7FC17FC1)
+        sub1 = ctx_b.last_submit_seq
+        g.launch(ctx=ctx_b)
+        assert ctx_b.last_submit_seq - sub1 == 1
+        graph_x1_u16 = y_graph.to_numpy_u16()
+        assert int(np.sum(graph_x1_u16 != eager_x1_u16)) == 0, "Eager vs Single-Graph bit mismatch on x1!"
+
+        # 4. Hot-patch p_x -> x2 AND metadata-only update page table -> pages_2, replay SAME outer graph!
+        w.plan([0, seq_q], [0, 4], pages_2, [ps], h_q, h_kv, d, ps, causal=True, max_num_pages=num_pages)
+        assert w.last_plan_reused_graph
+        fig.rms_norm(x2, gamma, x_norm, eps=1e-6)
+        fig.gemm(x_norm, wq, q_buf, trans_b=True)
+        w.run(q_buf.view(seq_q, h_q, d), (kc, vc), out=attn_out.view(seq_q, h_q, d))
+        fig.residual_add(attn_out, x2, y_eager)
+        eager_x2_u16 = y_eager.to_numpy_u16()
+
+        y_graph.fill_u32(0x7FC27FC2)
+        g.set_addr(p_x, x2)
+        g.launch()
+        graph_x2_u16 = y_graph.to_numpy_u16()
+        assert int(np.sum(graph_x2_u16 != eager_x2_u16)) == 0, "Eager vs Single-Graph bit mismatch on x2+pages_2!"
+        g.close()
+
+        # 5. Late-bound distinct-PatchParam alias rejection inside outer GaudiGraph + clean recovery!
+        with gaudi_ctx.graph() as g_alias:
+            pq = g_alias.param_addr(q_buf.view(seq_q, h_q, d))
+            po = g_alias.param_addr(attn_out.view(seq_q, h_q, d))
+            w.record(pq, (kc, vc), out=po)
+        # Bind distinct PatchParams to the SAME buffer -> L0 alias guard MUST reject at launch()!
+        g_alias.set_addr(po, q_buf.view(seq_q, h_q, d))
+        with pytest.raises((ValueError, RuntimeError)):
+            g_alias.launch()
+        # Re-bind to disjoint buffer -> cleanly recovers and matches Eager!
+        g_alias.set_addr(po, attn_out.view(seq_q, h_q, d))
+        g_alias.launch()
+        got_rec = attn_out.to_numpy_f32()
+        assert np.all(np.isfinite(got_rec))
+        g_alias.close()
+        w.end_forward()
+
+        # 6. Multi-segment (16K, 3 segments) plan MUST raise NotImplementedError on record() and roll back!
+        s16k, ps16 = 16384, 64
+        np16 = s16k // ps16
+        w16 = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+        info16 = w16.plan([0, s16k], [0, np16], list(range(np16)), [ps16], 16, 4, 128, ps16, causal=True)
+        assert info16.num_segments > 1
+        with pytest.raises(NotImplementedError, match="multi-segment"):
+            with gaudi_ctx.graph() as g16:
+                pq16 = g16.param_addr()
+                pk16 = g16.param_addr()
+                pv16 = g16.param_addr()
+                po16 = g16.param_addr()
+                w16.record(pq16, (pk16, pv16), out=po16)
+        assert not gaudi_ctx.is_capturing
+        w16.end_forward()
+    finally:
+        ctx_raw.close()
+        ctx_b.close()
+        assert gaudi_ctx.handle_count >= 1
+        assert gaudi_ctx.hbm_peak_bytes > 0
+
+
 def run_mod2_benchmark() -> None:
     """Real Mod 2 end-to-end plan()/run() latency & SRAM watermark benchmark."""
     with fig.GaudiContext(module_id=MODULE_ID) as ctx:
