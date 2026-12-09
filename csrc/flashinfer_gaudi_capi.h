@@ -37,7 +37,8 @@ typedef struct fig_plan_request_t {
   uint32_t kv_layout;           // fig_kv_layout_t
   uint32_t causal;              // 0 or 1
   int32_t window_left;          // -1 = disabled; >= 0 -> inclusive window_left + 1 tokens
-  float sm_scale;               // <= 0 -> auto 1 / sqrt(head_dim)
+  uint32_t has_sm_scale;        // 0 = auto 1/sqrt(head_dim); 1 = use explicit sm_scale (incl. 0.0)
+  float sm_scale;               // Used verbatim (>= 0.0) when has_sm_scale == 1
   float logits_soft_cap;        // <= 0 -> disabled
   uint32_t max_num_pages;       // 0 = infer max(paged_kv_indices) + 1
   uint32_t tile_q;              // 0 = auto
@@ -63,6 +64,7 @@ typedef struct fig_plan_summary_t {
   uint64_t total_mme_ops;
   uint64_t total_tpc_ops;
   uint64_t total_virtual_sob_waits;
+  float effective_sm_scale;
 } fig_plan_summary_t;
 
 typedef struct fig_host_plan_t fig_host_plan_t;
@@ -122,16 +124,23 @@ void fig_context_destroy(fig_context_t* ctx);
 
 int32_t fig_context_sync(fig_context_t* ctx);
 
+// Monotonic submission sequence counter and non-blocking completion poll (also reaps retired buffers).
+uint64_t fig_context_last_submit_seq(const fig_context_t* ctx);
+uint64_t fig_context_poll_completed_seq(fig_context_t* ctx);
+
 uint64_t fig_context_sram_capacity(const fig_context_t* ctx);
 
 int32_t fig_buffer_alloc(fig_context_t* ctx, size_t bytes, fig_buffer_t** out_buf);
 
+// Releases caller's buffer handle; underlying HBM remains allocated until all in-flight ops complete.
 void fig_buffer_free(fig_buffer_t* buf);
 
 uint64_t fig_buffer_addr(const fig_buffer_t* buf);
 
 size_t fig_buffer_size(const fig_buffer_t* buf);
 
+// Synchronous host<->device transfers; automatically wait for in-flight Compute dependencies
+// on the target address range before overwriting (H2D/memset) or reading back (D2H).
 int32_t fig_copy_h2d(fig_context_t* ctx, uint64_t dst_addr, const void* src, size_t bytes);
 
 int32_t fig_copy_d2h(fig_context_t* ctx, void* dst, uint64_t src_addr, size_t bytes);
@@ -139,7 +148,9 @@ int32_t fig_copy_d2h(fig_context_t* ctx, void* dst, uint64_t src_addr, size_t by
 int32_t fig_memset_u32(fig_context_t* ctx, uint64_t dst_addr, uint32_t value, size_t bytes);
 
 // Compiles a FlashInfer paged-attention batch into 1..N GraphExec segments and uploads
-// flat_gather_indices ONCE into the caller's workspace_addr (must hold >= gather_index_bytes).
+// flat_gather_indices ONCE into [workspace_addr, workspace_addr + gather_index_bytes).
+// Each live compiled plan exclusively owns its claimed workspace byte interval; overlapping
+// an active plan's workspace interval fails fast with FIG_ERR_INVALID_ARG until that plan is destroyed.
 int32_t fig_compiled_plan_create(fig_context_t* ctx,
                                  const fig_plan_request_t* req,
                                  uint64_t workspace_addr,
@@ -147,7 +158,7 @@ int32_t fig_compiled_plan_create(fig_context_t* ctx,
                                  fig_compiled_plan_t** out_plan,
                                  fig_plan_summary_t* out_summary);
 
-// Waits for any in-flight run() of `plan` to complete (safe before overwriting workspace).
+// Waits for any in-flight run() of `plan` to complete.
 int32_t fig_compiled_plan_wait(fig_compiled_plan_t* plan);
 
 // Launches compiled paged attention asynchronously on ctx's Compute Stream (zero sync!).
@@ -157,6 +168,7 @@ int32_t fig_compiled_plan_run(fig_compiled_plan_t* plan,
                               uint64_t v_cache_addr,
                               uint64_t out_addr);
 
+// Waits for any in-flight run() of `plan` before releasing its exclusive workspace claim.
 void fig_compiled_plan_destroy(fig_compiled_plan_t* plan);
 
 // Appends K/V tokens [nnz, num_kv_heads, head_dim] BF16 into paged KV cache (NHD or HND)

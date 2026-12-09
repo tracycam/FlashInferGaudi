@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 import time
@@ -158,9 +159,9 @@ def test_prefill_nhd_and_hnd_append_and_parity(gaudi_ctx: fig.GaudiContext):
     out_nhd = gaudi_ctx.empty(q_packed.shape, dtype="bfloat16")
     out_nhd.fill_u32(0x7FC17FC1)
     w_nhd.run(d_q, (kc_nhd, vc_nhd), out=out_nhd)
-    gaudi_ctx.synchronize()
+    w_nhd.end_forward()
 
-    # HND path (reuses same workspace cleanly via race-free wait)
+    # HND path (explicitly reuses same workspace after w_nhd releases its claim)
     kc_hnd = gaudi_ctx.zeros((num_pages, h_kv, page_size, d), dtype="bfloat16")
     vc_hnd = gaudi_ctx.zeros((num_pages, h_kv, page_size, d), dtype="bfloat16")
     fig.append_paged_kv_cache(
@@ -175,7 +176,7 @@ def test_prefill_nhd_and_hnd_append_and_parity(gaudi_ctx: fig.GaudiContext):
     out_hnd = gaudi_ctx.empty(q_packed.shape, dtype="bfloat16")
     out_hnd.fill_u32(0x7FC27FC2)
     w_hnd.run(d_q, (kc_hnd, vc_hnd), out=out_hnd)
-    gaudi_ctx.synchronize()
+    w_hnd.end_forward()
 
     assert info_nhd.num_segments == 1 and info_hnd.num_segments == 1
     assert info_nhd.max_sram_bytes <= gaudi_ctx.sram_capacity
@@ -243,6 +244,7 @@ def test_decode_wrapper_heterogeneous_batch(gaudi_ctx: fig.GaudiContext):
         w.run(d_q, (kc, vc), out=out)
         gaudi_ctx.synchronize()
         got = out.to_numpy_f32()
+        w.end_forward()
         for i in range(len(kv_lens)):
             ref = sdpa_ref_f64(q_list[i], k_list[i], v_list[i], causal=True)
             assert_close_f64(got[i : i + 1], ref, atol=2.5e-2, label=f"decode {layout} req#{i}")
@@ -464,8 +466,243 @@ def test_device_error_guards(gaudi_ctx: fig.GaudiContext):
 
     # Subsequent valid run succeeds immediately!
     out = w.run(q, (kc, vc))
-    gaudi_ctx.synchronize()
     assert np.all(np.isfinite(out.to_numpy_f32()))
+
+    # CPU and wrong-card external tensors are rejected before address submission!
+    class _BadDevTensor:
+        def __init__(self, ptr: int, dev: str):
+            self._ptr = ptr
+            self.shape = (4, h_q, d)
+            self.dtype = "bfloat16"
+            self.device = dev
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def is_contiguous(self) -> bool:
+            return True
+
+    with pytest.raises(ValueError, match="unsupported tensor device"):
+        w.run(_BadDevTensor(q.data_ptr(), "cpu"), (kc, vc))
+    wrong_mod = 0 if gaudi_ctx.module_id != 0 else 1
+    with pytest.raises(ValueError, match=f"module_id={gaudi_ctx.module_id}"):
+        w.run(_BadDevTensor(q.data_ptr(), f"hpu:{wrong_mod}"), (kc, vc))
+    w.end_forward()
+
+
+def test_dual_wrapper_workspace_ownership_no_page_corruption(gaudi_ctx: fig.GaudiContext):
+    """P1 #1 regression: exclusive workspace ownership prevents dual-wrapper page-table corruption."""
+    h_q, h_kv, d, page_size = 16, 4, 128, 16
+    q = gaudi_ctx.zeros((1, h_q, d), dtype="bfloat16")
+    kc = gaudi_ctx.zeros((2, page_size, h_kv, d), dtype="bfloat16")
+    vc_np = np.zeros((2, page_size, h_kv, d), dtype=np.float32)
+    vc_np[0, :, :, :] = 2.0  # Physical page 0 -> constant 2.0
+    vc_np[1, :, :, :] = 6.0  # Physical page 1 -> constant 6.0
+    vc = gaudi_ctx.from_float32(vc_np, dtype="bfloat16")
+
+    ws = gaudi_ctx.empty((2 * 1024 * 1024,), dtype="uint8")
+
+    # 1. Two wrappers targeting the SAME workspace region: B.plan() MUST fail fast (no silent overwrite of A!)
+    wa = fig.BatchDecodeWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+    wb = fig.BatchDecodeWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+    wa.plan([0, 1], [0], [page_size], h_q, h_kv, d, page_size)
+    assert_close_f64(wa.run(q, (kc, vc)).to_numpy_f32(), np.full((1, h_q, d), 2.0), atol=1e-3, label="A first")
+    with pytest.raises(ValueError, match="overlaps an active compiled plan"):
+        wb.plan([0, 1], [1], [page_size], h_q, h_kv, d, page_size)
+    # A's page table must remain completely uncorrupted!
+    assert_close_f64(wa.run(q, (kc, vc)).to_numpy_f32(), np.full((1, h_q, d), 2.0), atol=1e-3, label="A after rejected B")
+    wa.end_forward()
+
+    # 2. Two concurrent wrappers using disjoint byte_slice() intervals of ONE shared workspace buffer:
+    #    A reads page 0 (2.0), B reads page 1 (6.0), A STILL reads page 0 (2.0)!
+    ws_a = ws.byte_slice(0, 1024 * 1024)
+    ws_b = ws.byte_slice(1024 * 1024, 1024 * 1024)
+    wa2 = fig.BatchDecodeWithPagedKVCacheWrapper(ws_a, kv_layout="NHD")
+    wb2 = fig.BatchDecodeWithPagedKVCacheWrapper(ws_b, kv_layout="NHD")
+    wa2.plan([0, 1], [0], [page_size], h_q, h_kv, d, page_size)
+    wb2.plan([0, 1], [1], [page_size], h_q, h_kv, d, page_size)
+    # Launch A, B, A, B back-to-back unsynced and verify exact page isolation!
+    out_a1 = wa2.run(q, (kc, vc))
+    out_b1 = wb2.run(q, (kc, vc))
+    out_a2 = wa2.run(q, (kc, vc))
+    out_b2 = wb2.run(q, (kc, vc))
+    assert_close_f64(out_a1.to_numpy_f32(), np.full((1, h_q, d), 2.0), atol=1e-3, label="concurrent A1")
+    assert_close_f64(out_b1.to_numpy_f32(), np.full((1, h_q, d), 6.0), atol=1e-3, label="concurrent B1")
+    assert_close_f64(out_a2.to_numpy_f32(), np.full((1, h_q, d), 2.0), atol=1e-3, label="concurrent A2")
+    assert_close_f64(out_b2.to_numpy_f32(), np.full((1, h_q, d), 6.0), atol=1e-3, label="concurrent B2")
+
+    # 3. After releasing wa2, a new wrapper can cleanly take over ws_a with page 1 (6.0).
+    wa2.end_forward()
+    wc = fig.BatchDecodeWithPagedKVCacheWrapper(ws_a, kv_layout="NHD")
+    wc.plan([0, 1], [1], [page_size], h_q, h_kv, d, page_size)
+    assert_close_f64(wc.run(q, (kc, vc)).to_numpy_f32(), np.full((1, h_q, d), 6.0), atol=1e-3, label="handoff C")
+    wc.end_forward()
+    wb2.end_forward()
+
+
+def test_async_temporary_tensor_delete_and_explicit_free(gaudi_ctx: fig.GaudiContext):
+    """P1 #2 regression: deleting or calling free() on temporary Q/KV/views right after async run() stays safe."""
+    rng = np.random.default_rng(909)
+    h_q, h_kv, d, page_size = 16, 4, 128, 16
+    q_len, kv_len = 256, 1024
+    num_pages = kv_len // page_size
+    pages = _make_shuffled_pages(num_pages, stride=13, offset=5)
+
+    q_np = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(q_len, h_q, d)).astype(np.float32))
+    k_np = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(kv_len, h_kv, d)).astype(np.float32))
+    v_np = quantize_bf16_f32(rng.uniform(-0.7, 0.7, size=(kv_len, h_kv, d)).astype(np.float32))
+    ref = sdpa_ref_f64(q_np, k_np, v_np, causal=True)
+
+    kc = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+    vc = gaudi_ctx.zeros((num_pages, page_size, h_kv, d), dtype="bfloat16")
+    bi, pos = fig.get_batch_indices_positions([0, kv_len], [kv_len], nnz=kv_len)
+
+    # Async append with immediate explicit free() of temporary append_key/append_value!
+    dk_tmp = gaudi_ctx.from_float32(k_np, dtype="bfloat16")
+    dv_tmp = gaudi_ctx.from_float32(v_np, dtype="bfloat16")
+    fig.append_paged_kv_cache(dk_tmp, dv_tmp, bi, pos, (kc, vc), pages, [0, num_pages], [page_size])
+    dk_tmp.free()
+    dv_tmp.free()
+
+    ws = gaudi_ctx.empty((2 * 1024 * 1024,), dtype="uint8")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+    w.plan([0, q_len], [0, num_pages], pages, [page_size], h_q, h_kv, d, page_size, causal=True)
+
+    # Case A: del temporary Q right after async run() + allocate HBM noise to stress allocator reuse
+    q_del = gaudi_ctx.from_float32(q_np, dtype="bfloat16")
+    out_a = w.run(q_del, (kc, vc))
+    del q_del
+    gc.collect()
+    noise = gaudi_ctx.empty((q_len, h_q, d), dtype="bfloat16")
+    noise.fill_u32(0x3F803F80)
+
+    # Case B: explicit free() on Q view right after async run()
+    q_free = gaudi_ctx.from_float32(q_np, dtype="bfloat16")
+    q_view = q_free.view(q_len, h_q, d)
+    out_b = w.run(q_view, (kc, vc))
+    q_free.free()
+    del q_free, q_view
+    noise2 = gaudi_ctx.empty((q_len, h_q, d), dtype="bfloat16")
+    noise2.fill_u32(0xBF80BF80)
+
+    assert_close_f64(out_a.to_numpy_f32(), ref, atol=2.5e-2, label="temp del Q")
+    assert_close_f64(out_b.to_numpy_f32(), ref, atol=2.5e-2, label="temp explicit free Q view")
+    w.end_forward()
+    noise.free()
+    noise2.free()
+
+
+def test_prefill_default_causal_false_and_sm_scale_zero_analytic(gaudi_ctx: fig.GaudiContext):
+    """P1 #3 regression: BatchPrefill default causal=False and explicit sm_scale=0.0 vs None on Mod 2."""
+    h_q, h_kv, d, page_size = 16, 4, 128, 16
+    ws = gaudi_ctx.empty((2 * 1024 * 1024,), dtype="uint8")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+
+    # Part 1: Q=K=0, V=[2, 6] (2 tokens) -> omitted causal (False) gives [4, 4]; causal=True gives [2, 4]!
+    q0 = gaudi_ctx.zeros((2, h_q, d), dtype="bfloat16")
+    kc0 = gaudi_ctx.zeros((1, page_size, h_kv, d), dtype="bfloat16")
+    vc0_np = np.zeros((1, page_size, h_kv, d), dtype=np.float32)
+    vc0_np[0, 0, :, :] = 2.0
+    vc0_np[0, 1, :, :] = 6.0
+    vc0 = gaudi_ctx.from_float32(vc0_np, dtype="bfloat16")
+
+    w.plan([0, 2], [0, 1], [0], [2], h_q, h_kv, d, page_size)  # causal omitted -> False!
+    got_default = w.run(q0, (kc0, vc0)).to_numpy_f32()
+    assert_close_f64(got_default[0], np.full((h_q, d), 4.0), atol=1e-3, label="default causal=False tok0")
+    assert_close_f64(got_default[1], np.full((h_q, d), 4.0), atol=1e-3, label="default causal=False tok1")
+
+    w.plan([0, 2], [0, 1], [0], [2], h_q, h_kv, d, page_size, causal=True)
+    got_causal = w.run(q0, (kc0, vc0)).to_numpy_f32()
+    assert_close_f64(got_causal[0], np.full((h_q, d), 2.0), atol=1e-3, label="explicit causal=True tok0")
+    assert_close_f64(got_causal[1], np.full((h_q, d), 4.0), atol=1e-3, label="explicit causal=True tok1")
+
+    # Part 2: Explicit sm_scale=0.0 vs sm_scale=None on Q/K-sensitive multi-tile causal & non-causal!
+    # 256 tokens across 2 KV tiles (tile_k=128) tests BOTH uniform weighting AND masked (-inf * 0.0) NaN safety!
+    s = 256
+    num_pages = s // page_size
+    pages = list(range(num_pages))
+    q_qk = np.zeros((s, h_q, d), dtype=np.float32)
+    q_qk[:, :, 0] = 8.0
+    kc_qk = np.zeros((num_pages, page_size, h_kv, d), dtype=np.float32)
+    vc_qk = np.zeros((num_pages, page_size, h_kv, d), dtype=np.float32)
+    even = (np.arange(page_size) & 1) == 0
+    kc_qk[:, :, :, 0] = np.where(even, 1.0, -1.0)[None, :, None]
+    vc_qk[:, :, :, :] = np.where(even, 1.0, 5.0)[None, :, None, None]
+
+    dq_qk = gaudi_ctx.from_float32(q_qk, dtype="bfloat16")
+    dkc_qk = gaudi_ctx.from_float32(kc_qk, dtype="bfloat16")
+    dvc_qk = gaudi_ctx.from_float32(vc_qk, dtype="bfloat16")
+
+    # sm_scale=None (default 1/sqrt(128)) -> skewed weights (~1.78228)
+    w.plan([0, s], [0, num_pages], pages, [page_size], h_q, h_kv, d, page_size,
+           causal=False, sm_scale=None, tile_q=128, tile_k=128)
+    got_auto = w.run(dq_qk, (dkc_qk, dvc_qk)).to_numpy_f32()
+    we = math.exp(8.0 / math.sqrt(float(d)))
+    wo = math.exp(-8.0 / math.sqrt(float(d)))
+    exp_auto = (we * 1.0 + wo * 5.0) / (we + wo)
+    assert_close_f64(got_auto, np.full((s, h_q, d), exp_auto), atol=2.5e-2, label="sm_scale=None non-causal")
+
+    # Explicit sm_scale=0.0 (non-causal) -> exact uniform mean 3.0!
+    w.plan([0, s], [0, num_pages], pages, [page_size], h_q, h_kv, d, page_size,
+           causal=False, sm_scale=0.0, tile_q=128, tile_k=128)
+    got_zero_nc = w.run(dq_qk, (dkc_qk, dvc_qk)).to_numpy_f32()
+    assert_close_f64(got_zero_nc, np.full((s, h_q, d), 3.0), atol=1.5e-2, label="sm_scale=0.0 non-causal")
+
+    # Explicit sm_scale=0.0 (causal, multi-tile) -> prefix mean (no (-inf)*0.0 NaNs on masked 4-row tiles!)
+    w.plan([0, s], [0, num_pages], pages, [page_size], h_q, h_kv, d, page_size,
+           causal=True, sm_scale=0.0, tile_q=128, tile_k=128)
+    got_zero_c = w.run(dq_qk, (dkc_qk, dvc_qk)).to_numpy_f32()
+    L = np.arange(1, s + 1, dtype=np.float64)
+    n_even = ((L + 1) // 2).astype(np.float64)
+    n_odd = (L // 2).astype(np.float64)
+    exp_prefix = ((n_even * 1.0 + n_odd * 5.0) / L)[:, None, None]
+    assert_close_f64(got_zero_c, np.broadcast_to(exp_prefix, (s, h_q, d)), atol=2.0e-2, label="sm_scale=0.0 causal multi-tile")
+    w.end_forward()
+
+
+def test_immediate_readback_without_manual_sync(gaudi_ctx: fig.GaudiContext):
+    """P1 #4 regression: run().to_numpy_f32() & append->to_numpy_f32() synchronize producer automatically."""
+    h_q, h_kv, d, page_size = 16, 4, 128, 64
+    s = 2048  # Heavy enough (~0.85 ms on Mod 2) that an unsynced RX PDMA immediately reads stale sentinel!
+    num_pages = s // page_size
+    pages = _make_shuffled_pages(num_pages, stride=7, offset=3)
+
+    q_np = np.zeros((s, h_q, d), dtype=np.float32)
+    kc_np = np.zeros((num_pages, page_size, h_kv, d), dtype=np.float32)
+    vc_a = np.full((num_pages, page_size, h_kv, d), 2.5, dtype=np.float32)
+    vc_b = np.full((num_pages, page_size, h_kv, d), -3.5, dtype=np.float32)
+
+    dq = gaudi_ctx.from_float32(q_np, dtype="bfloat16")
+    dkc = gaudi_ctx.from_float32(kc_np, dtype="bfloat16")
+    dvc_a = gaudi_ctx.from_float32(vc_a, dtype="bfloat16")
+    dvc_b = gaudi_ctx.from_float32(vc_b, dtype="bfloat16")
+    ws = gaudi_ctx.empty((2 * 1024 * 1024,), dtype="uint8")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws, kv_layout="NHD")
+    w.plan([0, s], [0, num_pages], pages, [page_size], h_q, h_kv, d, page_size, causal=True)
+
+    # 1. Immediate chained wrapper.run(...).to_numpy_f32() with ZERO manual synchronize()!
+    out_reuse = gaudi_ctx.empty((s, h_q, d), dtype="bfloat16")
+    for expected, dvc in [(2.5, dvc_a), (-3.5, dvc_b), (2.5, dvc_a)]:
+        out_reuse.fill_u32(0x7FC17FC1)
+        got = w.run(dq, (dkc, dvc), out=out_reuse).to_numpy_f32()
+        assert_close_f64(got, np.full((s, h_q, d), expected), atol=1e-2, label=f"immediate readback {expected}")
+
+    # 2. Immediate out = w.run(...) (freshly allocated) -> .to_numpy_f32() without synchronize()!
+    got_fresh = w.run(dq, (dkc, dvc_b)).to_numpy_f32()
+    assert_close_f64(got_fresh, np.full((s, h_q, d), -3.5), atol=1e-2, label="immediate fresh out readback")
+
+    # 3. Immediate readback of KV cache right after async append_paged_kv_cache (zero manual sync)!
+    kc_app = gaudi_ctx.zeros((2, 16, h_kv, d), dtype="bfloat16")
+    vc_app = gaudi_ctx.zeros((2, 16, h_kv, d), dtype="bfloat16")
+    k_src = gaudi_ctx.from_float32(np.full((16, h_kv, d), 4.25, dtype=np.float32), dtype="bfloat16")
+    v_src = gaudi_ctx.from_float32(np.full((16, h_kv, d), -1.75, dtype=np.float32), dtype="bfloat16")
+    bi, pos = fig.get_batch_indices_positions([0, 16], [16], nnz=16)
+    fig.append_paged_kv_cache(k_src, v_src, bi, pos, (kc_app, vc_app), [1], [0, 1], [16], kv_layout="NHD")
+    got_kc = kc_app.to_numpy_f32()
+    got_vc = vc_app.to_numpy_f32()
+    assert_close_f64(got_kc[1], np.full((16, h_kv, d), 4.25), atol=1e-3, label="immediate append k_cache readback")
+    assert_close_f64(got_vc[1], np.full((16, h_kv, d), -1.75), atol=1e-3, label="immediate append v_cache readback")
+    w.end_forward()
 
 
 def run_mod2_benchmark() -> None:
@@ -493,6 +730,11 @@ def run_mod2_benchmark() -> None:
             for _ in range(5):
                 w.run(q, (kc, vc), out=out)
             ctx.synchronize()
+            t_single0 = time.perf_counter()
+            for _ in range(16):
+                w.run(q, (kc, vc), out=out)
+                ctx.synchronize()
+            single_us = (time.perf_counter() - t_single0) * 1e6 / 16
             iters = 32
             t1 = time.perf_counter()
             for _ in range(iters):
@@ -503,8 +745,10 @@ def run_mod2_benchmark() -> None:
             print(
                 f"  Decode  B={bs:2d} kv={kv_len:4d} (G=8,D=128) | tile=({info.tile_q},{info.tile_k:4d}) | "
                 f"segs={info.num_segments} | SRAM={info.max_sram_bytes/(1024**2):5.2f}M | "
-                f"plan={plan_ms:5.2f}ms | host_submit={submit_us:5.1f}us | layer_e2e={e2e_us:7.1f}us"
+                f"plan={plan_ms:5.2f}ms | host_submit={submit_us:5.1f}us | "
+                f"single_e2e={single_us:6.1f}us | amort_e2e={e2e_us:6.1f}us"
             )
+            w.end_forward()
 
         # 2. Prefill sweep (8K & 16K paged causal, H_q=16, H_kv=4, D=128)
         for s in (2048, 8192, 16384):
@@ -533,6 +777,7 @@ def run_mod2_benchmark() -> None:
                 f"segs={info.num_segments} | SRAM={info.max_sram_bytes/(1024**2):5.2f}M | "
                 f"plan={plan_ms:5.2f}ms | layer_e2e={e2e_ms:6.2f}ms ({tflops:4.1f}T)"
             )
+            w.end_forward()
 
 
 if __name__ == "__main__":

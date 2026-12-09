@@ -68,11 +68,13 @@ else()
   # Pure-host build: zero Gaudi SDK / SCAL / hl-thunk required; tests the exact C++ planning code.
   add_library(flashinfer_gaudi SHARED
     csrc/flashinfer_gaudi_plan.cpp
+    "${GAUDIRT_SOURCE_DIR}/src/mme_desc.cpp"
     "${GAUDIRT_SOURCE_DIR}/src/ops/attention_plan.cpp"
   )
   target_include_directories(flashinfer_gaudi PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
     "${GAUDIRT_SOURCE_DIR}/include"
+    "${GAUDIRT_SOURCE_DIR}/src"
   )
 endif()
 

@@ -3,14 +3,21 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import math
 import struct
+from types import SimpleNamespace
 import warnings
+import weakref
 
 import pytest
 
 import flashinfer_gaudi as fig
+from flashinfer_gaudi import _capi
 from flashinfer_gaudi.device import (
+    DeviceTensor,
+    GaudiContext,
     bf16_u16_bytes_to_float32_list,
     extract_device_view,
     float32_to_bf16_u16_bytes,
@@ -115,17 +122,61 @@ def test_host_plan_auto_tile_selection():
 
     # 2. 8K prefill: auto-selects 512x512 fitting inside 48 MiB SRAM
     p_8k, _, _ = fig.plan_batch_paged_host(
-        [0, 8192], [0, 128], list(range(128)), [64], 16, 4, 128, 64,
+        [0, 8192], [0, 128], list(range(128)), [64], 16, 4, 128, 64, causal=True,
     )
     assert (p_8k.tile_q, p_8k.tile_k) == (512, 512)
     assert p_8k.max_sram_bytes <= 48 * 1024 * 1024
 
     # 3. Wide GQA (G=32, D=256, kv=1024): 512x512 needs >80 MiB/group, so auto-picker shrinks cleanly
     p_wide, _, _ = fig.plan_batch_paged_host(
-        [0, 512], [0, 64], list(range(64)), [16], 64, 2, 256, 16,
+        [0, 512], [0, 64], list(range(64)), [16], 64, 2, 256, 16, causal=True,
     )
     assert p_wide.max_sram_bytes <= 48 * 1024 * 1024
     assert p_wide.tile_q <= 256 or p_wide.tile_k <= 256
+
+    # 4. Explicit uncompilable tiles (>1023 TPC ops per unit) fail fast via L2 single-source budget!
+    pages_40k = list(range(40960 // 64))
+    with pytest.raises(ValueError, match="Virtual SOB budget"):
+        fig.plan_batch_paged_host(
+            [0, 1], [0, len(pages_40k)], pages_40k, [64], 16, 4, 128, 64,
+            causal=True, tile_q=1, tile_k=128,
+        )
+
+
+def test_host_defaults_causal_false_and_sm_scale_semantics():
+    # Upstream FlashInfer BatchPrefill default is causal=False:
+    # q_len=30 > kv_len=24 is legal under default causal=False, rejected when causal=True.
+    p_def, _, _ = fig.plan_batch_paged_host(
+        [0, 30], [0, 2], [3, 1], [8], 16, 4, 128, 16,
+    )
+    assert p_def.total_q_tokens == 30
+    assert math.isclose(p_def.effective_sm_scale, 1.0 / math.sqrt(128.0), rel_tol=1e-6)
+
+    # For q_len=256, kv_len=512, tile_q=128, tile_k=128:
+    # causal=False visits all 4 KV tiles for both Q tiles (2*4*2=16 MME ops);
+    # causal=True skips tile 3 for Q tile 0 (only 3+4=7 KV tiles -> 14 MME ops).
+    pages = list(range(32))
+    p_nc, _, _ = fig.plan_batch_paged_host(
+        [0, 256], [0, 32], pages, [16], 16, 4, 128, 16, tile_q=128, tile_k=128,
+    )
+    p_c, _, _ = fig.plan_batch_paged_host(
+        [0, 256], [0, 32], pages, [16], 16, 4, 128, 16, causal=True, tile_q=128, tile_k=128,
+    )
+    assert p_nc.total_mme_ops == 16 and p_c.total_mme_ops == 14
+
+    # Explicit sm_scale=0.0 MUST stay 0.0 (not fallback to 1/sqrt(D)); negative must fail.
+    p_zero, _, _ = fig.plan_batch_paged_host(
+        [0, 4], [0, 2], [0, 1], [8], 16, 4, 128, 16, sm_scale=0.0,
+    )
+    assert p_zero.effective_sm_scale == 0.0
+    p_custom, _, _ = fig.plan_batch_paged_host(
+        [0, 4], [0, 2], [0, 1], [8], 16, 4, 128, 16, sm_scale=0.25,
+    )
+    assert math.isclose(p_custom.effective_sm_scale, 0.25, rel_tol=1e-6)
+    with pytest.raises(ValueError, match="sm_scale"):
+        fig.plan_batch_paged_host(
+            [0, 4], [0, 2], [0, 1], [8], 16, 4, 128, 16, sm_scale=-0.1,
+        )
 
 
 def test_get_batch_indices_positions_and_append_slots():
@@ -249,11 +300,23 @@ def test_bf16_rne_and_duck_typed_device_view():
         assert rt[2] == 1.0 and math.isinf(rt[5]) and math.isnan(rt[7])
 
     class FakeTensor:
-        def __init__(self, ptr: int, shape: tuple[int, ...], dtype: str, contig: bool = True):
+        def __init__(
+            self,
+            ptr: int,
+            shape: tuple[int, ...],
+            dtype: str,
+            contig: bool = True,
+            device=None,
+            is_cpu: bool = False,
+        ):
             self._ptr = ptr
             self.shape = shape
             self.dtype = dtype
             self._contig = contig
+            if device is not None:
+                self.device = device
+            if is_cpu:
+                self.is_cpu = True
 
         def data_ptr(self) -> int:
             return self._ptr
@@ -261,10 +324,203 @@ def test_bf16_rne_and_duck_typed_device_view():
         def is_contiguous(self) -> bool:
             return self._contig
 
-    v = extract_device_view(FakeTensor(0x100000, (4, 16, 128), "torch.bfloat16"), "q")
+    fake_ctx = SimpleNamespace(module_id=2)
+    v = extract_device_view(FakeTensor(0x100000, (4, 16, 128), "torch.bfloat16"), "q", expected_ctx=fake_ctx)
     assert v.data_ptr == 0x100000 and v.dtype == "bfloat16" and v.nbytes == 4 * 16 * 128 * 2
+
+    # Valid Gaudi device specifications on matching module_id
+    for ok_dev in ("hpu:2", "gaudi:2", "hpu", SimpleNamespace(type="privateuseone", index=2)):
+        ok_v = extract_device_view(
+            FakeTensor(0x200000, (4, 16, 128), "bfloat16", device=ok_dev), "q", expected_ctx=fake_ctx
+        )
+        assert ok_v.data_ptr == 0x200000
+
+    # Reject CPU, CUDA, MPS, Meta, and wrong Gaudi card index before any address submission!
+    for bad_dev in ("cpu", "cuda:0", "mps", "meta", SimpleNamespace(type="cpu", index=None)):
+        with pytest.raises(ValueError, match="unsupported tensor device"):
+            extract_device_view(
+                FakeTensor(0x100000, (4, 16, 128), "bfloat16", device=bad_dev), "q", expected_ctx=fake_ctx
+            )
+    with pytest.raises(ValueError, match="CPU tensor"):
+        extract_device_view(
+            FakeTensor(0x100000, (4, 16, 128), "bfloat16", is_cpu=True), "q", expected_ctx=fake_ctx
+        )
+    with pytest.raises(ValueError, match="module_id=2"):
+        extract_device_view(
+            FakeTensor(0x100000, (4, 16, 128), "bfloat16", device="hpu:0"), "q", expected_ctx=fake_ctx
+        )
+    with pytest.raises(ValueError, match="module_id=2"):
+        extract_device_view(
+            FakeTensor(0x100000, (4, 16, 128), "bfloat16", device=SimpleNamespace(type="gaudi", index=1)),
+            "q",
+            expected_ctx=fake_ctx,
+        )
 
     with pytest.raises(ValueError, match="contiguous"):
         extract_device_view(FakeTensor(0x100000, (4, 16, 128), "bfloat16", contig=False), "q")
     with pytest.raises(ValueError, match="null device pointer"):
         extract_device_view(FakeTensor(0, (4, 16, 128), "bfloat16"), "q")
+
+
+def test_recording_stub_inflight_storage_retention_and_defaults(monkeypatch):
+    """Pure-host recording C-ABI stub verifying async tensor/view/external lifetimes & causal=False default."""
+    state = {
+        "next_addr": 0x10000000,
+        "next_handle": 100,
+        "bufs": {},          # handle -> (addr, size)
+        "freed_handles": [],
+        "submit_seq": 0,
+        "completed_seq": 0,
+        "plan_reqs": [],
+        "active_plans": set(),
+    }
+
+    class RecordingStubLib:
+        def fig_has_device_support(self):
+            return 1
+
+        def fig_last_error(self):
+            return b"stub error"
+
+        def fig_context_create(self, mod_id, aot, inc, cache, out_ptr):
+            out_ptr._obj.value = 1
+            return _capi.FIG_OK
+
+        def fig_context_destroy(self, ctx):
+            pass
+
+        def fig_context_sync(self, ctx):
+            state["completed_seq"] = state["submit_seq"]
+            return _capi.FIG_OK
+
+        def fig_context_last_submit_seq(self, ctx):
+            return state["submit_seq"]
+
+        def fig_context_poll_completed_seq(self, ctx):
+            return state["completed_seq"]
+
+        def fig_context_sram_capacity(self, ctx):
+            return 48 * 1024 * 1024
+
+        def fig_buffer_alloc(self, ctx, size, out_ptr):
+            sz = int(size.value if hasattr(size, "value") else size)
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            addr = state["next_addr"]
+            state["next_addr"] += ((sz + 4095) // 4096) * 4096
+            state["bufs"][h] = (addr, sz)
+            out_ptr._obj.value = h
+            return _capi.FIG_OK
+
+        def fig_buffer_free(self, handle):
+            h = int(handle.value if hasattr(handle, "value") else handle)
+            state["freed_handles"].append(h)
+
+        def fig_buffer_addr(self, handle):
+            h = int(handle.value if hasattr(handle, "value") else handle)
+            return state["bufs"][h][0]
+
+        def fig_buffer_size(self, handle):
+            h = int(handle.value if hasattr(handle, "value") else handle)
+            return state["bufs"][h][1]
+
+        def fig_memset_u32(self, ctx, addr, val, sz):
+            return _capi.FIG_OK
+
+        def fig_compiled_plan_create(self, ctx, req_ptr, ws_addr, ws_sz, out_plan, out_summary):
+            req = req_ptr._obj
+            state["plan_reqs"].append((int(req.causal), int(req.has_sm_scale), float(req.sm_scale)))
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            state["active_plans"].add(h)
+            out_plan._obj.value = h
+            s = out_summary._obj
+            s.num_requests = req.batch_size
+            s.total_q_tokens = 2
+            s.num_qo_heads = req.num_qo_heads
+            s.num_kv_heads = req.num_kv_heads
+            s.head_dim = req.head_dim
+            s.page_size = req.page_size
+            s.required_num_pages = 2
+            s.kv_layout = req.kv_layout
+            s.tile_q = 2
+            s.tile_k = 128
+            s.effective_sm_scale = req.sm_scale if req.has_sm_scale else (1.0 / math.sqrt(req.head_dim))
+            return _capi.FIG_OK
+
+        def fig_compiled_plan_wait(self, plan):
+            return _capi.FIG_OK
+
+        def fig_compiled_plan_destroy(self, plan):
+            h = int(plan.value if hasattr(plan, "value") else plan)
+            state["active_plans"].discard(h)
+
+        def fig_compiled_plan_run(self, plan, q, k, v, out):
+            state["submit_seq"] += 1
+            return _capi.FIG_OK
+
+    stub = RecordingStubLib()
+    monkeypatch.setattr(_capi, "get_lib", lambda: stub)
+    monkeypatch.setattr(_capi, "has_device_support", lambda: True)
+    monkeypatch.setattr("flashinfer_gaudi.device.get_lib", lambda: stub)
+    monkeypatch.setattr("flashinfer_gaudi.device.has_device_support", lambda: True)
+    monkeypatch.setattr("flashinfer_gaudi.paged_attention.get_lib", lambda: stub)
+
+    ctx = GaudiContext(module_id=2)
+    ws = ctx.empty((1024 * 1024,), dtype="uint8")
+    kc = ctx.empty((2, 16, 4, 128), dtype="bfloat16")
+    vc = ctx.empty((2, 16, 4, 128), dtype="bfloat16")
+    w = fig.BatchPrefillWithPagedKVCacheWrapper(ws)
+
+    # Default prefill causal MUST be False (0) and explicit sm_scale=0.0 MUST set has_sm_scale=1!
+    info = w.plan([0, 2], [0, 1], [0], [2], 16, 4, 128, 16, sm_scale=0.0)
+    assert state["plan_reqs"][-1] == (0, 1, 0.0)
+    assert info.effective_sm_scale == 0.0
+
+    # 1. Dropping the last Python reference to Q right after async run() MUST NOT free its HBM buffer!
+    q_tmp = ctx.empty((2, 16, 128), dtype="bfloat16")
+    q_handle = int(q_tmp._storage.buf.value)
+    out = w.run(q_tmp, (kc, vc))
+    del q_tmp
+    gc.collect()
+    assert q_handle not in state["freed_handles"], "In-flight Q was freed prematurely on del!"
+
+    # 2. Explicit q2.free() right after async run() invalidates Python handle but DEFERS fig_buffer_free!
+    q2 = ctx.empty((2, 16, 128), dtype="bfloat16")
+    q2_view = q2.view(2, 16, 128)
+    q2_handle = int(q2._storage.buf.value)
+    w.run(q2_view, (kc, vc), out=out)
+    q2.free()
+    with pytest.raises(RuntimeError, match="freed"):
+        q2_view.data_ptr()
+    assert q2_handle not in state["freed_handles"], "Explicit free() bypassed in-flight deferral!"
+
+    # 3. External Python tensor passed to async run() stays alive until completion!
+    class ExtTensor:
+        def __init__(self, ptr: int):
+            self._ptr = ptr
+            self.shape = (2, 16, 128)
+            self.dtype = "bfloat16"
+            self.device = "gaudi:2"
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def is_contiguous(self) -> bool:
+            return True
+
+    ext_q = ExtTensor(0x90000000)
+    ext_ref = weakref.ref(ext_q)
+    w.run(ext_q, (kc, vc), out=out)
+    del ext_q
+    gc.collect()
+    assert ext_ref() is not None, "External tensor was GC'd before async run() completed!"
+
+    # 4. Once hardware completion advances via synchronize(), ALL retired buffers & external refs release!
+    ctx.synchronize()
+    gc.collect()
+    assert q_handle in state["freed_handles"]
+    assert q2_handle in state["freed_handles"]
+    assert ext_ref() is None
+    w.end_forward()
+    ctx.close()

@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import array
+from collections import deque
 import ctypes
 from dataclasses import dataclass
-import math
 import struct
 from typing import Any, Iterable, Optional, Sequence, Tuple
 
@@ -33,6 +33,8 @@ _DTYPE_ALIASES = {
     "u8": "uint8",
     "torch.uint8": "uint8",
 }
+
+_ALLOWED_GAUDI_DEVICE_TYPES = frozenset({"hpu", "gaudi", "gaudirt", "privateuseone"})
 
 
 def normalize_dtype(dtype: Any) -> str:
@@ -159,6 +161,52 @@ def to_int32_array(seq: Any, name: str) -> Tuple[ctypes.Array, int]:
     return buf, n
 
 
+def _parse_device_spec(dev: Any, name: str) -> Tuple[str, Optional[int]]:
+    if hasattr(dev, "type"):
+        dev_type = str(dev.type).strip().lower()
+        idx_raw = getattr(dev, "index", None)
+        if idx_raw is None:
+            return dev_type, None
+        if isinstance(idx_raw, bool) or not isinstance(idx_raw, int) or idx_raw < 0:
+            raise ValueError(f"{name}: invalid tensor device index {idx_raw!r}")
+        return dev_type, idx_raw
+
+    text = str(dev).strip().lower()
+    if not text:
+        raise ValueError(f"{name}: empty tensor device specification")
+    if ":" in text:
+        dev_type, idx_str = text.split(":", 1)
+        dev_type = dev_type.strip()
+        try:
+            idx = int(idx_str.strip())
+        except ValueError as exc:
+            raise ValueError(f"{name}: invalid tensor device {dev!r}") from exc
+        if idx < 0:
+            raise ValueError(f"{name}: invalid negative device index in {dev!r}")
+        return dev_type, idx
+    return text, None
+
+
+def _validate_external_device(
+    obj: Any, name: str, expected_ctx: Optional["GaudiContext"]
+) -> None:
+    if bool(getattr(obj, "is_cpu", False)):
+        raise ValueError(f"{name}: CPU tensor cannot be passed to Gaudi2 device API")
+    dev = getattr(obj, "device", None)
+    if dev is not None:
+        dev_type, dev_idx = _parse_device_spec(dev, name)
+        if dev_type not in _ALLOWED_GAUDI_DEVICE_TYPES:
+            raise ValueError(
+                f"{name}: unsupported tensor device {dev!r} "
+                f"(expected Gaudi device in {sorted(_ALLOWED_GAUDI_DEVICE_TYPES)})"
+            )
+        if dev_idx is not None and expected_ctx is not None and dev_idx != expected_ctx.module_id:
+            raise ValueError(
+                f"{name}: tensor is on device index {dev_idx}, "
+                f"but GaudiContext targets module_id={expected_ctx.module_id}"
+            )
+
+
 @dataclass(frozen=True)
 class DeviceBufferView:
     data_ptr: int
@@ -166,22 +214,32 @@ class DeviceBufferView:
     dtype: str
     nbytes: int
     ctx: Optional["GaudiContext"]
+    owner: Any = None
 
 
-def extract_device_view(obj: Any, name: str) -> DeviceBufferView:
-    """Accept DeviceTensor or any contiguous device object exposing data_ptr/shape/dtype."""
+def extract_device_view(
+    obj: Any, name: str, *, expected_ctx: Optional["GaudiContext"] = None
+) -> DeviceBufferView:
+    """Accept DeviceTensor or any contiguous Gaudi device object exposing data_ptr/shape/dtype."""
     if isinstance(obj, DeviceTensor):
+        if expected_ctx is not None and obj.ctx is not expected_ctx:
+            raise ValueError(
+                f"{name}: DeviceTensor belongs to a different GaudiContext "
+                f"(module_id={obj.ctx.module_id} != {expected_ctx.module_id})"
+            )
         return DeviceBufferView(
             data_ptr=obj.data_ptr(),
             shape=obj.shape,
             dtype=obj.dtype,
             nbytes=obj.nbytes,
             ctx=obj.ctx,
+            owner=obj._storage,
         )
     if not (hasattr(obj, "data_ptr") and hasattr(obj, "shape") and hasattr(obj, "dtype")):
         raise TypeError(
             f"{name}: expected DeviceTensor or device tensor with .data_ptr()/.shape/.dtype"
         )
+    _validate_external_device(obj, name, expected_ctx)
     if hasattr(obj, "is_contiguous") and not obj.is_contiguous():
         raise ValueError(f"{name}: device tensor must be contiguous")
     shape = tuple(int(d) for d in obj.shape)
@@ -191,7 +249,53 @@ def extract_device_view(obj: Any, name: str) -> DeviceBufferView:
     if nbytes > 0 and ptr == 0:
         raise ValueError(f"{name}: null device pointer")
     ctx = getattr(obj, "ctx", None)
-    return DeviceBufferView(data_ptr=ptr, shape=shape, dtype=dtype, nbytes=nbytes, ctx=ctx)
+    if expected_ctx is not None and ctx is not None and ctx is not expected_ctx:
+        raise ValueError(f"{name}: external tensor belongs to a different GaudiContext")
+    return DeviceBufferView(
+        data_ptr=ptr, shape=shape, dtype=dtype, nbytes=nbytes, ctx=ctx, owner=obj
+    )
+
+
+class _DeviceStorage:
+    """Ref-counted owner of a single C++ fig_buffer_t allocation shared by a tensor and its views/slices."""
+
+    def __init__(self, ctx: "GaudiContext", buf_handle: ctypes.c_void_p) -> None:
+        self.ctx = ctx
+        self.buf: Optional[ctypes.c_void_p] = buf_handle
+        lib = get_lib()
+        self.base_addr = int(lib.fig_buffer_addr(buf_handle))
+        self.alloc_size = int(lib.fig_buffer_size(buf_handle))
+        self.user_freed = False
+        self.last_submit_seq = 0
+        self.active_plan_count = 0
+
+    @property
+    def is_live(self) -> bool:
+        return (not self.user_freed) and (self.buf is not None)
+
+    def _release_c_handle_now(self) -> None:
+        if self.buf is not None:
+            h = self.buf
+            self.buf = None
+            self.base_addr = 0
+            get_lib().fig_buffer_free(h)
+
+    def request_free(self) -> None:
+        """Explicit user free(): invalidate immediately in Python, defer C free while in-flight/pinned."""
+        self.user_freed = True
+        if self.buf is None:
+            return
+        self.ctx._reap_inflight()
+        if self.active_plan_count > 0 or self.last_submit_seq > self.ctx._completed_seq:
+            self.ctx._defer_storage_release(self)
+        else:
+            self._release_c_handle_now()
+
+    def __del__(self) -> None:
+        try:
+            self._release_c_handle_now()
+        except Exception:
+            pass
 
 
 class GaudiContext:
@@ -221,6 +325,9 @@ class GaudiContext:
         check_status(rc)
         self._handle: Optional[ctypes.c_void_p] = out
         self.module_id = int(module_id)
+        self._completed_seq: int = 0
+        self._inflight_refs: deque[Tuple[int, Tuple[Any, ...]]] = deque()
+        self._deferred_frees: list[_DeviceStorage] = []
 
     @property
     def handle(self) -> ctypes.c_void_p:
@@ -229,15 +336,82 @@ class GaudiContext:
         return self._handle
 
     @property
+    def device(self) -> str:
+        return f"gaudi:{self.module_id}"
+
+    @property
     def sram_capacity(self) -> int:
         return int(get_lib().fig_context_sram_capacity(self.handle))
 
+    def _reap_inflight(self) -> None:
+        if self._handle is None:
+            return
+        done = int(get_lib().fig_context_poll_completed_seq(self._handle))
+        if done > self._completed_seq:
+            self._completed_seq = done
+        while self._inflight_refs and self._inflight_refs[0][0] <= self._completed_seq:
+            self._inflight_refs.popleft()
+        if self._deferred_frees:
+            still_pending: list[_DeviceStorage] = []
+            for st in self._deferred_frees:
+                if st.active_plan_count == 0 and st.last_submit_seq <= self._completed_seq:
+                    st._release_c_handle_now()
+                else:
+                    still_pending.append(st)
+            self._deferred_frees = still_pending
+
+    def _defer_storage_release(self, storage: _DeviceStorage) -> None:
+        if storage not in self._deferred_frees:
+            self._deferred_frees.append(storage)
+
+    def _retain_inflight(self, owners: Iterable[Any]) -> None:
+        if self._handle is None:
+            return
+        seq = int(get_lib().fig_context_last_submit_seq(self._handle))
+        kept: list[Any] = []
+        seen_ids: set[int] = set()
+        for obj in owners:
+            if obj is None:
+                continue
+            oid = id(obj)
+            if oid in seen_ids:
+                continue
+            seen_ids.add(oid)
+            if isinstance(obj, _DeviceStorage) and seq > obj.last_submit_seq:
+                obj.last_submit_seq = seq
+            kept.append(obj)
+        if kept:
+            self._inflight_refs.append((seq, tuple(kept)))
+        self._reap_inflight()
+
     def synchronize(self) -> None:
         check_status(get_lib().fig_context_sync(self.handle))
+        last_seq = int(get_lib().fig_context_last_submit_seq(self.handle))
+        if last_seq > self._completed_seq:
+            self._completed_seq = last_seq
+        self._inflight_refs.clear()
+        if self._deferred_frees:
+            still_pending: list[_DeviceStorage] = []
+            for st in self._deferred_frees:
+                if st.active_plan_count == 0:
+                    st._release_c_handle_now()
+                else:
+                    still_pending.append(st)
+            self._deferred_frees = still_pending
 
     def close(self) -> None:
         if self._handle is not None:
-            get_lib().fig_context_destroy(self._handle)
+            h = self._handle
+            # Drain all device work first, release Python refs while C context is live, then destroy.
+            try:
+                get_lib().fig_context_sync(h)
+            except Exception:
+                pass
+            self._inflight_refs.clear()
+            for st in self._deferred_frees:
+                st._release_c_handle_now()
+            self._deferred_frees.clear()
+            get_lib().fig_context_destroy(h)
             self._handle = None
 
     def __enter__(self) -> "GaudiContext":
@@ -253,6 +427,7 @@ class GaudiContext:
             pass
 
     def empty(self, shape: Sequence[int], dtype: Any = "bfloat16") -> "DeviceTensor":
+        self._reap_inflight()
         dt = normalize_dtype(dtype)
         shp = tuple(int(d) for d in shape)
         nbytes = _shape_numel(shp) * dtype_itemsize(dt)
@@ -260,7 +435,8 @@ class GaudiContext:
             raise ValueError("GaudiContext.empty: zero-byte allocation is not supported")
         out = ctypes.c_void_p()
         check_status(get_lib().fig_buffer_alloc(self.handle, ctypes.c_size_t(nbytes), ctypes.byref(out)))
-        return DeviceTensor(self, out, shp, dt)
+        storage = _DeviceStorage(self, out)
+        return DeviceTensor._from_storage(storage, 0, shp, dt)
 
     def zeros(self, shape: Sequence[int], dtype: Any = "bfloat16") -> "DeviceTensor":
         t = self.empty(shape, dtype=dtype)
@@ -308,25 +484,47 @@ class DeviceTensor:
         shape: Tuple[int, ...],
         dtype: str,
         *,
-        _owner: Optional["DeviceTensor"] = None,
+        _storage: Optional[_DeviceStorage] = None,
+        _byte_offset: int = 0,
     ) -> None:
-        self._ctx = ctx
-        self._buf: Optional[ctypes.c_void_p] = buf_handle
-        self._owner = _owner
+        storage = _storage if _storage is not None else _DeviceStorage(ctx, buf_handle)
+        self._storage: _DeviceStorage = storage
+        self._byte_offset: int = int(_byte_offset)
         self._shape = tuple(int(d) for d in shape)
         self._dtype = normalize_dtype(dtype)
         self._nbytes = _shape_numel(self._shape) * dtype_itemsize(self._dtype)
-        lib = get_lib()
-        self._addr = int(lib.fig_buffer_addr(buf_handle))
-        self._alloc_size = int(lib.fig_buffer_size(buf_handle))
-        if self._nbytes > self._alloc_size:
+        if self._byte_offset < 0 or self._byte_offset + self._nbytes > self._storage.alloc_size:
             raise ValueError(
-                f"DeviceTensor view ({self._nbytes} bytes) exceeds allocation ({self._alloc_size} bytes)"
+                f"DeviceTensor view ([{self._byte_offset}, {self._byte_offset + self._nbytes})) "
+                f"exceeds allocation ({self._storage.alloc_size} bytes)"
             )
+
+    @classmethod
+    def _from_storage(
+        cls,
+        storage: _DeviceStorage,
+        byte_offset: int,
+        shape: Tuple[int, ...],
+        dtype: str,
+    ) -> "DeviceTensor":
+        if not storage.is_live or storage.buf is None:
+            raise RuntimeError("DeviceTensor has been freed")
+        return cls(
+            storage.ctx,
+            storage.buf,
+            shape,
+            dtype,
+            _storage=storage,
+            _byte_offset=byte_offset,
+        )
 
     @property
     def ctx(self) -> GaudiContext:
-        return self._ctx
+        return self._storage.ctx
+
+    @property
+    def device(self) -> str:
+        return self._storage.ctx.device
 
     @property
     def shape(self) -> Tuple[int, ...]:
@@ -347,30 +545,48 @@ class DeviceTensor:
         return True
 
     def data_ptr(self) -> int:
-        if self._buf is None:
+        if not self._storage.is_live:
             raise RuntimeError("DeviceTensor has been freed")
-        return self._addr
+        return self._storage.base_addr + self._byte_offset
 
     def view(self, *shape: int) -> "DeviceTensor":
-        if self._buf is None:
+        if not self._storage.is_live:
             raise RuntimeError("DeviceTensor has been freed")
         shp = tuple(int(d) for d in shape)
         if _shape_numel(shp) != self.numel():
             raise ValueError(f"Cannot view shape {self._shape} as {shp}")
-        root = self._owner if self._owner is not None else self
-        return DeviceTensor(self._ctx, self._buf, shp, self._dtype, _owner=root)
+        return DeviceTensor._from_storage(self._storage, self._byte_offset, shp, self._dtype)
+
+    def byte_slice(self, offset: int, size: int, dtype: Any = "uint8") -> "DeviceTensor":
+        """Create a non-owning sub-range view sharing the same underlying storage (e.g., workspace partitioning)."""
+        if not self._storage.is_live:
+            raise RuntimeError("DeviceTensor has been freed")
+        dt = normalize_dtype(dtype)
+        item = dtype_itemsize(dt)
+        off = int(offset)
+        sz = int(size)
+        if off < 0 or sz <= 0 or off + sz > self._nbytes:
+            raise ValueError(
+                f"byte_slice(offset={off}, size={sz}) out of bounds for {self._nbytes}-byte tensor"
+            )
+        if sz % item != 0:
+            raise ValueError(f"byte_slice size={sz} must be divisible by dtype itemsize={item}")
+        return DeviceTensor._from_storage(
+            self._storage, self._byte_offset + off, (sz // item,), dt
+        )
 
     def fill_u32(self, value: int) -> None:
         if self._nbytes % 4 != 0:
             raise ValueError(f"fill_u32 requires 4-byte aligned size, got {self._nbytes}")
         check_status(
             get_lib().fig_memset_u32(
-                self._ctx.handle,
+                self.ctx.handle,
                 ctypes.c_uint64(self.data_ptr()),
                 ctypes.c_uint32(value),
                 ctypes.c_size_t(self._nbytes),
             )
         )
+        self.ctx._reap_inflight()
 
     def copy_from_bytes(self, data: bytes) -> None:
         if len(data) != self._nbytes:
@@ -378,23 +594,25 @@ class DeviceTensor:
         buf = ctypes.create_string_buffer(data, self._nbytes)
         check_status(
             get_lib().fig_copy_h2d(
-                self._ctx.handle,
+                self.ctx.handle,
                 ctypes.c_uint64(self.data_ptr()),
                 ctypes.cast(buf, ctypes.c_void_p),
                 ctypes.c_size_t(self._nbytes),
             )
         )
+        self.ctx._reap_inflight()
 
     def to_bytes(self) -> bytes:
         buf = ctypes.create_string_buffer(self._nbytes)
         check_status(
             get_lib().fig_copy_d2h(
-                self._ctx.handle,
+                self.ctx.handle,
                 ctypes.cast(buf, ctypes.c_void_p),
                 ctypes.c_uint64(self.data_ptr()),
                 ctypes.c_size_t(self._nbytes),
             )
         )
+        self.ctx._reap_inflight()
         return buf.raw
 
     def to_numpy_u16(self) -> Any:
@@ -425,14 +643,4 @@ class DeviceTensor:
         raise ValueError(f"to_float32_list not supported for dtype {self._dtype}")
 
     def free(self) -> None:
-        if self._buf is not None:
-            if self._owner is None:
-                get_lib().fig_buffer_free(self._buf)
-            self._buf = None
-            self._addr = 0
-
-    def __del__(self) -> None:
-        try:
-            self.free()
-        except Exception:
-            pass
+        self._storage.request_free()

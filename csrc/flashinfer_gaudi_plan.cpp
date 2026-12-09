@@ -17,17 +17,7 @@ namespace {
 thread_local std::string g_last_error;
 
 constexpr uint64_t kDefaultSramBytes = 48ull * 1024ull * 1024ull;
-constexpr uint32_t kMaxGraphTpcOps = 1023u;
 constexpr uint64_t kMaxI32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-
-bool single_unit_fits_tpc_budget(const gaudirt::ops::AttentionPlan& ap) {
-  for (uint32_t qt = 0u; qt < ap.q_tiles.size(); ++qt) {
-    const uint32_t n_kt = ap.active_kv_tile_range(qt).count();
-    const uint64_t unit_tpc = 2ull + static_cast<uint64_t>(n_kt) * (n_kt > 1u ? 4ull : 3ull);
-    if (unit_tpc > kMaxGraphTpcOps) return false;
-  }
-  return true;
-}
 
 std::pair<uint32_t, uint32_t> choose_attention_tiles(
     const gaudirt::ops::AttentionConfig& base_cfg,
@@ -107,7 +97,7 @@ std::pair<uint32_t, uint32_t> choose_attention_tiles(
     probe.tile_k = tk;
     try {
       const auto ap = gaudirt::ops::AttentionPlan::plan(probe, sram_capacity_bytes);
-      if (single_unit_fits_tpc_budget(ap)) {
+      if (ap.fits_graph_unit_budget()) {
         return {tq, tk};
       }
     } catch (const std::invalid_argument&) {
@@ -115,7 +105,7 @@ std::pair<uint32_t, uint32_t> choose_attention_tiles(
     }
   }
   throw std::invalid_argument(
-      "FlashInferGaudi: no (tile_q, tile_k) fits inside remaining SRAM and Gaudi2 GraphExec TPC budget");
+      "FlashInferGaudi: no (tile_q, tile_k) fits inside remaining SRAM and L2 Gaudi2 GraphExec budget");
 }
 
 }  // namespace
@@ -169,8 +159,14 @@ BuiltBatchPlan build_batch_plan(const fig_plan_request_t& req,
   if (req.window_left >= std::numeric_limits<int32_t>::max()) {
     throw std::invalid_argument("FlashInferGaudi: window_left overflows int32 window_size");
   }
-  if (!std::isfinite(req.sm_scale) || !std::isfinite(req.logits_soft_cap)) {
-    throw std::invalid_argument("FlashInferGaudi: sm_scale and logits_soft_cap must be finite");
+  if (req.has_sm_scale != 0u && req.has_sm_scale != 1u) {
+    throw std::invalid_argument("FlashInferGaudi: has_sm_scale must be 0 or 1");
+  }
+  if (!std::isfinite(req.logits_soft_cap)) {
+    throw std::invalid_argument("FlashInferGaudi: logits_soft_cap must be finite");
+  }
+  if (req.has_sm_scale == 1u && (!std::isfinite(req.sm_scale) || req.sm_scale < 0.0f)) {
+    throw std::invalid_argument("FlashInferGaudi: explicit sm_scale must be finite and >= 0.0");
   }
   if (req.qo_indptr[0] != 0 || req.paged_kv_indptr[0] != 0) {
     throw std::invalid_argument("FlashInferGaudi: qo_indptr[0] and paged_kv_indptr[0] must be 0");
@@ -277,7 +273,8 @@ BuiltBatchPlan build_batch_plan(const fig_plan_request_t& req,
   shared.num_q_heads = req.num_qo_heads;
   shared.num_kv_heads = req.num_kv_heads;
   shared.head_dim = req.head_dim;
-  shared.scale = req.sm_scale;
+  shared.use_custom_scale = (req.has_sm_scale == 1u);
+  shared.scale = (req.has_sm_scale == 1u) ? req.sm_scale : 0.0f;
   shared.softcap = req.logits_soft_cap;
   shared.causal = (req.causal == 1u);
   shared.window_size = (req.window_left >= 0) ? (req.window_left + 1) : 0;
@@ -291,6 +288,15 @@ BuiltBatchPlan build_batch_plan(const fig_plan_request_t& req,
   shared.tile_k = tk;
 
   BatchAttentionPlan bp = BatchAttentionPlan::plan(shared, batch_reqs, req.page_size, max_slots, sram_cap);
+  for (size_t ri = 0; ri < bp.requests.size(); ++ri) {
+    if (!bp.requests[ri].fits_graph_unit_budget()) {
+      std::ostringstream oss;
+      oss << "FlashInferGaudi: request " << ri
+          << " with tile=(" << tq << ", " << tk
+          << ") exceeds L2 Gaudi2 per-GraphExec Virtual SOB budget; increase tile_k or use auto tiles";
+      throw std::invalid_argument(oss.str());
+    }
+  }
 
   BuiltBatchPlan out{};
   out.max_slots = max_slots;
@@ -311,6 +317,7 @@ BuiltBatchPlan build_batch_plan(const fig_plan_request_t& req,
   out.summary.total_mme_ops = bp.total_estimated_mme_ops;
   out.summary.total_tpc_ops = bp.total_estimated_tpc_ops;
   out.summary.total_virtual_sob_waits = 0u;
+  out.summary.effective_sm_scale = bp.requests.empty() ? 0.0f : bp.requests[0].effective_scale;
   out.plan = std::move(bp);
   return out;
 }

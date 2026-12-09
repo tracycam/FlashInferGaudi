@@ -19,6 +19,7 @@ from .device import (
     DeviceBufferView,
     DeviceTensor,
     GaudiContext,
+    _DeviceStorage,
     extract_device_view,
     normalize_dtype,
     to_int32_array,
@@ -53,6 +54,7 @@ class PlanInfo:
     total_mme_ops: int
     total_tpc_ops: int
     total_virtual_sob_waits: int
+    effective_sm_scale: float
 
     @classmethod
     def _from_c(cls, s: FigPlanSummary) -> "PlanInfo":
@@ -74,6 +76,7 @@ class PlanInfo:
             total_mme_ops=int(s.total_mme_ops),
             total_tpc_ops=int(s.total_tpc_ops),
             total_virtual_sob_waits=int(s.total_virtual_sob_waits),
+            effective_sm_scale=float(s.effective_sm_scale),
         )
 
 
@@ -88,7 +91,7 @@ def _make_c_request(
     page_size: int,
     *,
     kv_layout: str = "NHD",
-    causal: bool = True,
+    causal: bool = False,
     sm_scale: Optional[float] = None,
     window_left: int = -1,
     logits_soft_cap: float = 0.0,
@@ -133,7 +136,12 @@ def _make_c_request(
     req.kv_layout = _parse_kv_layout(kv_layout)
     req.causal = 1 if causal else 0
     req.window_left = int(window_left)
-    req.sm_scale = 0.0 if sm_scale is None else float(sm_scale)
+    if sm_scale is None:
+        req.has_sm_scale = 0
+        req.sm_scale = 0.0
+    else:
+        req.has_sm_scale = 1
+        req.sm_scale = float(sm_scale)
     req.logits_soft_cap = float(logits_soft_cap)
     req.max_num_pages = 0 if max_num_pages is None else int(max_num_pages)
     req.tile_q = int(tile_q)
@@ -154,7 +162,7 @@ def plan_batch_paged_host(
     page_size: int,
     *,
     kv_layout: str = "NHD",
-    causal: bool = True,
+    causal: bool = False,
     sm_scale: Optional[float] = None,
     window_left: int = -1,
     logits_soft_cap: float = 0.0,
@@ -292,12 +300,15 @@ def _intervals_overlap(a_ptr: int, a_bytes: int, b_ptr: int, b_bytes: int) -> bo
 
 
 def _validate_paged_kv_pair(
-    paged_kv_cache: Any, kv_layout: str
+    paged_kv_cache: Any,
+    kv_layout: str,
+    *,
+    expected_ctx: Optional[GaudiContext] = None,
 ) -> Tuple[DeviceBufferView, DeviceBufferView, int, int, int, int]:
     if not isinstance(paged_kv_cache, (tuple, list)) or len(paged_kv_cache) != 2:
         raise TypeError("paged_kv_cache must be a 2-tuple (k_cache, v_cache)")
-    k_view = extract_device_view(paged_kv_cache[0], "k_cache")
-    v_view = extract_device_view(paged_kv_cache[1], "v_cache")
+    k_view = extract_device_view(paged_kv_cache[0], "k_cache", expected_ctx=expected_ctx)
+    v_view = extract_device_view(paged_kv_cache[1], "v_cache", expected_ctx=expected_ctx)
     if k_view.dtype != "bfloat16" or v_view.dtype != "bfloat16":
         raise ValueError(
             f"paged_kv_cache must be bfloat16 (got k={k_view.dtype}, v={v_view.dtype})"
@@ -328,10 +339,20 @@ def append_paged_kv_cache(
 ) -> None:
     """FlashInfer-compatible asynchronous paged KV-cache append (supports NHD and HND)."""
     layout = "HND" if _parse_kv_layout(kv_layout) == FIG_KV_HND else "NHD"
-    k_in = extract_device_view(append_key, "append_key")
-    v_in = extract_device_view(append_value, "append_value")
+    k_in = extract_device_view(append_key, "append_key", expected_ctx=ctx)
+    v_in = extract_device_view(append_value, "append_value", expected_ctx=ctx)
+    eff_ctx = ctx or k_in.ctx or v_in.ctx
     k_cache, v_cache, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
-        paged_kv_cache, layout
+        paged_kv_cache, layout, expected_ctx=eff_ctx
+    )
+    eff_ctx = eff_ctx or k_cache.ctx or v_cache.ctx
+    if eff_ctx is None:
+        raise ValueError("append_paged_kv_cache: pass ctx=GaudiContext when using external tensor views")
+    # Re-validate all external devices against the resolved GaudiContext module_id.
+    k_in = extract_device_view(append_key, "append_key", expected_ctx=eff_ctx)
+    v_in = extract_device_view(append_value, "append_value", expected_ctx=eff_ctx)
+    k_cache, v_cache, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
+        paged_kv_cache, layout, expected_ctx=eff_ctx
     )
     if k_in.dtype != "bfloat16" or v_in.dtype != "bfloat16":
         raise ValueError("append_key and append_value must be bfloat16")
@@ -348,10 +369,6 @@ def append_paged_kv_cache(
         for src_name, src in (("append_key", k_in), ("append_value", v_in)):
             if _intervals_overlap(dst.data_ptr, dst.nbytes, src.data_ptr, src.nbytes):
                 raise ValueError(f"append_paged_kv_cache: {dst_name} must not overlap {src_name}")
-
-    eff_ctx = ctx or k_in.ctx or k_cache.ctx
-    if eff_ctx is None:
-        raise ValueError("append_paged_kv_cache: pass ctx=GaudiContext when using external tensor views")
 
     slots = build_append_slots(
         batch_indices,
@@ -383,6 +400,7 @@ def append_paged_kv_cache(
             _parse_kv_layout(layout),
         )
     )
+    eff_ctx._retain_inflight((k_in.owner, v_in.owner, k_cache.owner, v_cache.owner))
 
 
 def append_paged_kv_cache_with_slots(
@@ -396,11 +414,21 @@ def append_paged_kv_cache_with_slots(
 ) -> None:
     """Zero-H2D paged KV-cache append reusing a pre-uploaded [nnz] INT32 device slot buffer across layers."""
     layout = "HND" if _parse_kv_layout(kv_layout) == FIG_KV_HND else "NHD"
-    k_in = extract_device_view(append_key, "append_key")
-    v_in = extract_device_view(append_value, "append_value")
-    s_in = extract_device_view(dev_slots, "dev_slots")
+    k_in = extract_device_view(append_key, "append_key", expected_ctx=ctx)
+    v_in = extract_device_view(append_value, "append_value", expected_ctx=ctx)
+    s_in = extract_device_view(dev_slots, "dev_slots", expected_ctx=ctx)
+    eff_ctx = ctx or k_in.ctx or v_in.ctx or s_in.ctx
     k_cache, v_cache, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
-        paged_kv_cache, layout
+        paged_kv_cache, layout, expected_ctx=eff_ctx
+    )
+    eff_ctx = eff_ctx or k_cache.ctx or v_cache.ctx
+    if eff_ctx is None:
+        raise ValueError("append_paged_kv_cache_with_slots: pass ctx=GaudiContext")
+    k_in = extract_device_view(append_key, "append_key", expected_ctx=eff_ctx)
+    v_in = extract_device_view(append_value, "append_value", expected_ctx=eff_ctx)
+    s_in = extract_device_view(dev_slots, "dev_slots", expected_ctx=eff_ctx)
+    k_cache, v_cache, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
+        paged_kv_cache, layout, expected_ctx=eff_ctx
     )
     if k_in.dtype != "bfloat16" or v_in.dtype != "bfloat16" or s_in.dtype != "int32":
         raise ValueError("append_key/value must be bfloat16 and dev_slots must be int32")
@@ -418,10 +446,6 @@ def append_paged_kv_cache_with_slots(
                     f"append_paged_kv_cache_with_slots: {dst_name} must not overlap {src_name}"
                 )
 
-    eff_ctx = ctx or k_in.ctx or k_cache.ctx or s_in.ctx
-    if eff_ctx is None:
-        raise ValueError("append_paged_kv_cache_with_slots: pass ctx=GaudiContext")
-
     check_status(
         get_lib().fig_append_paged_kv_dev_slots(
             eff_ctx.handle,
@@ -438,6 +462,7 @@ def append_paged_kv_cache_with_slots(
             _parse_kv_layout(layout),
         )
     )
+    eff_ctx._retain_inflight((k_in.owner, v_in.owner, s_in.owner, k_cache.owner, v_cache.owner))
 
 
 class _BasePagedKVCacheWrapper:
@@ -450,16 +475,20 @@ class _BasePagedKVCacheWrapper:
     ) -> None:
         self._kv_layout = "HND" if _parse_kv_layout(kv_layout) == FIG_KV_HND else "NHD"
         self._workspace_obj = float_workspace_buffer
-        self._workspace = extract_device_view(float_workspace_buffer, "float_workspace_buffer")
-        if self._workspace.nbytes == 0:
+        ws_view = extract_device_view(float_workspace_buffer, "float_workspace_buffer", expected_ctx=ctx)
+        if ws_view.nbytes == 0:
             raise ValueError("float_workspace_buffer must be non-empty")
-        eff_ctx = ctx or self._workspace.ctx
+        eff_ctx = ctx or ws_view.ctx
         if eff_ctx is None:
             raise ValueError(
                 "Wrapper requires ctx=GaudiContext when float_workspace_buffer is an external tensor view"
             )
+        self._workspace = extract_device_view(
+            float_workspace_buffer, "float_workspace_buffer", expected_ctx=eff_ctx
+        )
         self._ctx: GaudiContext = eff_ctx
         self._plan: Optional[ctypes.c_void_p] = None
+        self._plan_ws_owner: Any = None
         self._info: Optional[PlanInfo] = None
 
     @property
@@ -512,10 +541,13 @@ class _BasePagedKVCacheWrapper:
             tile_k=tile_k,
         )
         lib = get_lib()
-        # Race-free workspace reuse across steps: wait for any in-flight run() of the
-        # previous plan before uploading new flat_gather_indices into float_workspace_buffer.
-        if self._plan is not None:
-            check_status(lib.fig_compiled_plan_wait(self._plan))
+        # Re-validate live workspace buffer and release any previous plan owned by this wrapper
+        # (waiting for its last in-flight run and yielding its exclusive workspace claim).
+        ws_view = extract_device_view(
+            self._workspace_obj, "float_workspace_buffer", expected_ctx=self._ctx
+        )
+        self._workspace = ws_view
+        self.end_forward()
 
         new_plan = ctypes.c_void_p()
         summary = FigPlanSummary()
@@ -523,15 +555,16 @@ class _BasePagedKVCacheWrapper:
             lib.fig_compiled_plan_create(
                 self._ctx.handle,
                 ctypes.byref(req),
-                ctypes.c_uint64(self._workspace.data_ptr),
-                ctypes.c_size_t(self._workspace.nbytes),
+                ctypes.c_uint64(ws_view.data_ptr),
+                ctypes.c_size_t(ws_view.nbytes),
                 ctypes.byref(new_plan),
                 ctypes.byref(summary),
             )
         )
-        if self._plan is not None:
-            lib.fig_compiled_plan_destroy(self._plan)
         self._plan = new_plan
+        self._plan_ws_owner = ws_view.owner
+        if isinstance(self._plan_ws_owner, _DeviceStorage):
+            self._plan_ws_owner.active_plan_count += 1
         self._info = PlanInfo._from_c(summary)
         return self._info
 
@@ -545,7 +578,7 @@ class _BasePagedKVCacheWrapper:
         if self._plan is None or self._info is None:
             raise RuntimeError("Wrapper.plan() must be called before run()")
         info = self._info
-        q_view = extract_device_view(q, "q")
+        q_view = extract_device_view(q, "q", expected_ctx=self._ctx)
         if q_view.dtype != "bfloat16":
             raise ValueError(f"q must be bfloat16, got {q_view.dtype}")
         expected_q = (info.total_q_tokens, info.num_qo_heads, info.head_dim)
@@ -553,7 +586,7 @@ class _BasePagedKVCacheWrapper:
             raise ValueError(f"q shape {q_view.shape} != planned {expected_q}")
 
         k_view, v_view, num_pages, page_size, num_kv_heads, head_dim = _validate_paged_kv_pair(
-            paged_kv_cache, self._kv_layout
+            paged_kv_cache, self._kv_layout, expected_ctx=self._ctx
         )
         if page_size != info.page_size or num_kv_heads != info.num_kv_heads or head_dim != info.head_dim:
             raise ValueError(
@@ -567,10 +600,10 @@ class _BasePagedKVCacheWrapper:
 
         if out is None:
             out_obj: Any = self._ctx.empty(expected_q, dtype="bfloat16")
-            out_view = extract_device_view(out_obj, "out")
+            out_view = extract_device_view(out_obj, "out", expected_ctx=self._ctx)
         else:
             out_obj = out
-            out_view = extract_device_view(out_obj, "out")
+            out_view = extract_device_view(out_obj, "out", expected_ctx=self._ctx)
             if out_view.dtype != "bfloat16" or out_view.shape != expected_q:
                 raise ValueError(
                     f"out must be bfloat16 {expected_q}, got {out_view.dtype} {out_view.shape}"
@@ -596,23 +629,32 @@ class _BasePagedKVCacheWrapper:
                 ctypes.c_uint64(out_view.data_ptr),
             )
         )
+        self._ctx._retain_inflight(
+            (q_view.owner, k_view.owner, v_view.owner, out_view.owner, self._plan_ws_owner)
+        )
         return out_obj
 
     def end_forward(self) -> None:
         if self._plan is not None:
-            lib = get_lib()
-            check_status(lib.fig_compiled_plan_wait(self._plan))
-            lib.fig_compiled_plan_destroy(self._plan)
+            plan = self._plan
+            ws_owner = self._plan_ws_owner
             self._plan = None
+            self._plan_ws_owner = None
             self._info = None
+            lib = get_lib()
+            try:
+                check_status(lib.fig_compiled_plan_wait(plan))
+            finally:
+                lib.fig_compiled_plan_destroy(plan)
+                if isinstance(ws_owner, _DeviceStorage):
+                    ws_owner.active_plan_count = max(0, ws_owner.active_plan_count - 1)
+                self._ctx._reap_inflight()
 
     close = end_forward
 
     def __del__(self) -> None:
         try:
-            if self._plan is not None:
-                get_lib().fig_compiled_plan_destroy(self._plan)
-                self._plan = None
+            self.end_forward()
         except Exception:
             pass
 
@@ -631,7 +673,7 @@ class BatchPrefillWithPagedKVCacheWrapper(_BasePagedKVCacheWrapper):
         head_dim_qk: int,
         page_size: int,
         *,
-        causal: bool = True,
+        causal: bool = False,
         sm_scale: Optional[float] = None,
         window_left: int = -1,
         logits_soft_cap: float = 0.0,

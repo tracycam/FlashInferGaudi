@@ -32,6 +32,7 @@ class FigPlanRequest(ctypes.Structure):
         ("kv_layout", ctypes.c_uint32),
         ("causal", ctypes.c_uint32),
         ("window_left", ctypes.c_int32),
+        ("has_sm_scale", ctypes.c_uint32),
         ("sm_scale", ctypes.c_float),
         ("logits_soft_cap", ctypes.c_float),
         ("max_num_pages", ctypes.c_uint32),
@@ -60,6 +61,7 @@ class FigPlanSummary(ctypes.Structure):
         ("total_mme_ops", ctypes.c_uint64),
         ("total_tpc_ops", ctypes.c_uint64),
         ("total_virtual_sob_waits", ctypes.c_uint64),
+        ("effective_sm_scale", ctypes.c_float),
     ]
 
 
@@ -137,6 +139,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
         lib.fig_context_sync.argtypes = [vp]
         lib.fig_context_sync.restype = i32
+
+        lib.fig_context_last_submit_seq.argtypes = [vp]
+        lib.fig_context_last_submit_seq.restype = u64
+
+        lib.fig_context_poll_completed_seq.argtypes = [vp]
+        lib.fig_context_poll_completed_seq.restype = u64
 
         lib.fig_context_sram_capacity.argtypes = [vp]
         lib.fig_context_sram_capacity.restype = u64
