@@ -651,6 +651,40 @@ int32_t fig_moe_block(fig_context_t* ctx,
                       fig_addr_t hbm_workspace,
                       uint64_t hbm_workspace_bytes);
 
+typedef struct fig_dynamic_paged_config_t {
+  uint32_t batch_size;
+  uint32_t q_len;
+  uint32_t kv_bucket_len;
+  uint32_t num_qo_heads;
+  uint32_t num_kv_heads;
+  uint32_t head_dim;
+  uint32_t page_size;
+  uint32_t max_num_pages;
+  uint32_t max_blocks_per_seq;
+  uint32_t kv_layout;       // FIG_KV_NHD or FIG_KV_HND
+  uint32_t causal;          // 0 or 1
+  int32_t window_left;      // -1 disables; >= 0 => window_size = window_left + 1
+  float logits_soft_cap;    // <= 0 disables
+  uint32_t has_sm_scale;    // 0 = auto 1/sqrt(head_dim), 1 = explicit sm_scale
+  float sm_scale;
+  uint32_t tile_q;          // 0 = auto
+  uint32_t tile_k;          // 0 = auto
+  uint32_t derive_q_start;  // 1 = max(0, seq_len - q_len), 0 = q_start_offset
+  uint32_t q_start_offset;
+} fig_dynamic_paged_config_t;
+
+// Device-dynamic bucketed Paged Attention (reads block_tables & seq_lens on device).
+// Works identically in Eager mode and inside outer single-graph capture (zero recompile
+// as seq_lens grow or page IDs change within kv_bucket_len).
+int32_t fig_paged_attention_dynamic(fig_context_t* ctx,
+                                    const fig_dynamic_paged_config_t* cfg,
+                                    fig_addr_t q_addr,
+                                    fig_addr_t k_cache_addr,
+                                    fig_addr_t v_cache_addr,
+                                    fig_addr_t block_tables_addr,
+                                    fig_addr_t seq_lens_addr,
+                                    fig_addr_t out_addr);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

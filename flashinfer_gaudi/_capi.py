@@ -229,6 +229,30 @@ class FigMoePlanInfo(ctypes.Structure):
     ]
 
 
+class FigDynamicPagedConfig(ctypes.Structure):
+    _fields_ = [
+        ("batch_size", ctypes.c_uint32),
+        ("q_len", ctypes.c_uint32),
+        ("kv_bucket_len", ctypes.c_uint32),
+        ("num_qo_heads", ctypes.c_uint32),
+        ("num_kv_heads", ctypes.c_uint32),
+        ("head_dim", ctypes.c_uint32),
+        ("page_size", ctypes.c_uint32),
+        ("max_num_pages", ctypes.c_uint32),
+        ("max_blocks_per_seq", ctypes.c_uint32),
+        ("kv_layout", ctypes.c_uint32),
+        ("causal", ctypes.c_uint32),
+        ("window_left", ctypes.c_int32),
+        ("logits_soft_cap", ctypes.c_float),
+        ("has_sm_scale", ctypes.c_uint32),
+        ("sm_scale", ctypes.c_float),
+        ("tile_q", ctypes.c_uint32),
+        ("tile_k", ctypes.c_uint32),
+        ("derive_q_start", ctypes.c_uint32),
+        ("q_start_offset", ctypes.c_uint32),
+    ]
+
+
 _LIB: Optional[ctypes.CDLL] = None
 
 
@@ -563,6 +587,14 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             u64,
         ]
         lib.fig_moe_block.restype = i32
+
+        if hasattr(lib, "fig_paged_attention_dynamic"):
+            lib.fig_paged_attention_dynamic.argtypes = [
+                vp,
+                ctypes.POINTER(FigDynamicPagedConfig),
+                FigAddr, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            ]
+            lib.fig_paged_attention_dynamic.restype = i32
 
         # Direct L3a GaudiRT C11 Comm ABI symbols (resolved transitively via libgaudirt_c.so)
         if hasattr(lib, "grt_comm_create"):

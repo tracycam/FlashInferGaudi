@@ -574,4 +574,101 @@ int32_t fig_append_paged_kv_host_slots(fig_context_t* ctx,
   }
 }
 
+int32_t fig_paged_attention_dynamic(fig_context_t* ctx,
+                                    const fig_dynamic_paged_config_t* cfg,
+                                    fig_addr_t q_addr,
+                                    fig_addr_t k_cache_addr,
+                                    fig_addr_t v_cache_addr,
+                                    fig_addr_t block_tables_addr,
+                                    fig_addr_t seq_lens_addr,
+                                    fig_addr_t out_addr) {
+  clear_last_error();
+  if (!ctx || !ctx->grt || !cfg) {
+    set_last_error("fig_paged_attention_dynamic: null argument");
+    return FIG_ERR_INVALID_ARG;
+  }
+  try {
+    grt_context_t* grt = ctx->grt;
+    auto& stream = gaudirt::capi::stream(grt);
+    auto& cache = gaudirt::capi::kernel_cache(grt);
+    auto& sram = gaudirt::capi::sram_arena(grt);
+    if (!stream.is_capturing()) {
+      require_eager_fixed(q_addr, "paged_attention_dynamic");
+      require_eager_fixed(k_cache_addr, "paged_attention_dynamic");
+      require_eager_fixed(v_cache_addr, "paged_attention_dynamic");
+      require_eager_fixed(block_tables_addr, "paged_attention_dynamic");
+      require_eager_fixed(seq_lens_addr, "paged_attention_dynamic");
+      require_eager_fixed(out_addr, "paged_attention_dynamic");
+    }
+    if (cfg->kv_layout != FIG_KV_NHD && cfg->kv_layout != FIG_KV_HND) {
+      throw std::invalid_argument("fig_paged_attention_dynamic: invalid kv_layout");
+    }
+    if (cfg->window_left < -1) {
+      throw std::invalid_argument("fig_paged_attention_dynamic: window_left must be >= -1");
+    }
+    gaudirt::ops::AttentionConfig acfg{};
+    acfg.num_q_heads = cfg->num_qo_heads;
+    acfg.num_kv_heads = cfg->num_kv_heads;
+    acfg.head_dim = cfg->head_dim;
+    acfg.q_len = cfg->q_len;
+    acfg.kv_len = cfg->kv_bucket_len;
+    acfg.tile_q = cfg->tile_q;
+    acfg.tile_k = cfg->tile_k;
+    acfg.use_custom_scale = (cfg->has_sm_scale != 0u);
+    acfg.scale = acfg.use_custom_scale ? cfg->sm_scale : 0.0f;
+    acfg.softcap = cfg->logits_soft_cap;
+    acfg.causal = (cfg->causal != 0u);
+    acfg.window_size = (cfg->window_left >= 0) ? (cfg->window_left + 1) : 0;
+    acfg.q_start_offset = cfg->q_start_offset;
+    acfg.dynamic_kv_len = true;
+    acfg.q_layout = gaudirt::ops::KvLayout::NHD;
+    acfg.kv_layout =
+        (cfg->kv_layout == FIG_KV_HND) ? gaudirt::ops::KvLayout::HND : gaudirt::ops::KvLayout::NHD;
+    acfg.out_layout = gaudirt::ops::KvLayout::NHD;
+
+    const size_t rem_sram = sram.remaining();
+    const size_t aligned_rem = (rem_sram >= 256u) ? (rem_sram & ~size_t{255u}) : 0u;
+    const auto plan = gaudirt::ops::AttentionPlan::plan_auto(acfg, aligned_rem);
+
+    gaudirt::ops::paged_attention_dynamic_sram(
+        stream, cache, sram, plan, cfg->batch_size,
+        to_addr_ref(q_addr),
+        to_addr_ref(k_cache_addr),
+        to_addr_ref(v_cache_addr),
+        to_addr_ref(block_tables_addr),
+        cfg->max_blocks_per_seq,
+        to_addr_ref(seq_lens_addr),
+        cfg->page_size,
+        cfg->max_num_pages,
+        to_addr_ref(out_addr),
+        cfg->derive_q_start != 0u);
+
+    const size_t q_bytes = checked_mul_sz(
+        checked_mul_sz(static_cast<size_t>(cfg->batch_size) * cfg->q_len, cfg->num_qo_heads, "paged_attention_dynamic"),
+        checked_mul_sz(cfg->head_dim, 2u, "paged_attention_dynamic"),
+        "paged_attention_dynamic");
+    const size_t kv_bytes = checked_mul_sz(
+        checked_mul_sz(static_cast<size_t>(cfg->max_num_pages) * cfg->page_size, cfg->num_kv_heads, "paged_attention_dynamic"),
+        checked_mul_sz(cfg->head_dim, 2u, "paged_attention_dynamic"),
+        "paged_attention_dynamic");
+    const size_t bt_bytes = checked_mul_sz(
+        static_cast<size_t>(cfg->batch_size) * cfg->max_blocks_per_seq,
+        sizeof(int32_t), "paged_attention_dynamic");
+    const size_t sl_bytes = checked_mul_sz(
+        cfg->batch_size, sizeof(int32_t), "paged_attention_dynamic");
+    track_fig_operands(
+        grt,
+        {{q_addr, q_bytes},
+         {k_cache_addr, kv_bytes},
+         {v_cache_addr, kv_bytes},
+         {block_tables_addr, bt_bytes},
+         {seq_lens_addr, sl_bytes}},
+        {{out_addr, q_bytes}},
+        plan.sram_bytes_required);
+    return FIG_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 }  // extern "C"

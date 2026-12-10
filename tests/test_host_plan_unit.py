@@ -1312,6 +1312,17 @@ def test_gaudi_comm_host_validation_and_stub(monkeypatch):
         def grt_event_destroy(self, ev):
             calls.append(("ev_destroy", int(ev.value)))
 
+        def fig_paged_attention_dynamic(self, ctx, cfg_ptr, qa, kca, vca, bta, sla, oa):
+            c = cfg_ptr._obj
+            calls.append((
+                "dyn_paged",
+                int(c.batch_size), int(c.q_len), int(c.kv_bucket_len),
+                int(c.num_qo_heads), int(c.num_kv_heads), int(c.head_dim),
+                int(c.page_size), int(c.max_num_pages), int(c.max_blocks_per_seq),
+                int(c.kv_layout), int(c.window_left),
+            ))
+            return _capi.FIG_OK
+
     stub = CommStubLib()
     for mod in (_capi, "flashinfer_gaudi.device", "flashinfer_gaudi.ops", "flashinfer_gaudi.comm"):
         if isinstance(mod, str):
@@ -1366,6 +1377,25 @@ def test_gaudi_comm_host_validation_and_stub(monkeypatch):
 
     with pytest.raises(ValueError, match="bfloat16"):
         comm.all_reduce(bad_f32)
+
+    # Device-dynamic bucketed Paged Attention binding check (HND layout, B=2, window_left=63)
+    q_d = ctx.empty((2, 12, 256), dtype="bfloat16")
+    kc_d = ctx.empty((32, 1, 16, 256), dtype="bfloat16")
+    vc_d = ctx.empty((32, 1, 16, 256), dtype="bfloat16")
+    bt_d = ctx.empty((2, 16), dtype="int32")
+    sl_d = ctx.empty((2,), dtype="int32")
+    out_d = ctx.empty((2, 12, 256), dtype="bfloat16")
+    monkeypatch.setattr("flashinfer_gaudi.paged_attention.get_lib", lambda: stub)
+    res_o = fig.paged_attention_with_kv_cache(
+        q_d, (kc_d, vc_d), bt_d, sl_d, out=out_d, kv_bucket_len=256, kv_layout="HND", window_left=63
+    )
+    assert res_o is out_d
+    assert calls[-1] == ("dyn_paged", 2, 1, 256, 12, 1, 256, 16, 32, 16, _capi.FIG_KV_HND, 63)
+    with pytest.raises(ValueError, match="int32"):
+        fig.paged_attention_with_kv_cache(
+            q_d, (kc_d, vc_d), bt_d, bad_f32[:2] if hasattr(bad_f32, "__getitem__") else ctx.empty((2,), dtype="float32"),
+            out=out_d, kv_layout="HND",
+        )
 
     comm.unregister_buffer(buf)
     assert calls[-1] == ("unreg", 77, buf.data_ptr())

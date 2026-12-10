@@ -34,6 +34,7 @@ from .paged_attention import (
     append_paged_kv_cache_with_slots,
     build_append_slots,
     get_batch_indices_positions,
+    paged_attention_with_kv_cache,
     plan_batch_paged_host,
 )
 
@@ -67,6 +68,7 @@ __all__ = [
     "has_device_support",
     "moe_block",
     "moe_plan",
+    "paged_attention_with_kv_cache",
     "plan_batch_paged_host",
     "residual_add",
     "rms_norm",

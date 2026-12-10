@@ -26,86 +26,15 @@ std::pair<uint32_t, uint32_t> choose_attention_tiles(
     uint32_t req_tile_q,
     uint32_t req_tile_k,
     size_t sram_capacity_bytes) {
-  std::vector<std::pair<uint32_t, uint32_t>> cands;
-  auto add = [&](uint32_t tq, uint32_t tk) {
-    tq = std::max(1u, std::min(tq, max_q_len));
-    for (const auto& p : cands) {
-      if (p.first == tq && p.second == tk) return;
-    }
-    cands.emplace_back(tq, tk);
-  };
-
-  if (req_tile_q > 0u && req_tile_k > 0u) {
-    return {req_tile_q, req_tile_k};
-  } else if (req_tile_q > 0u) {
-    for (uint32_t tk : {1024u, 512u, 256u, 128u}) add(req_tile_q, tk);
-  } else if (req_tile_k > 0u) {
-    for (uint32_t tq : {512u, 256u, 128u, 64u, 32u, 16u, 1u}) add(tq, req_tile_k);
-  } else if (max_q_len == 1u) {
-    uint32_t cap_tk = 1024u;
-    if (max_kv_len <= 128u) cap_tk = 128u;
-    else if (max_kv_len <= 256u) cap_tk = 256u;
-    else if (max_kv_len <= 512u) cap_tk = 512u;
-    for (uint32_t tk : {1024u, 512u, 256u, 128u}) {
-      if (tk <= cap_tk) add(1u, tk);
-    }
-    // If huge KV sequence needs larger tile_k than cap_tk (shouldn't happen since cap_tk=1024)
-    add(1u, 1024u);
-  } else {
-    if (max_q_len >= 512u && max_kv_len >= 512u) {
-      add(512u, 512u);
-      add(256u, 512u);
-      add(256u, 256u);
-      add(128u, 256u);
-      add(128u, 128u);
-      add(64u, 128u);
-      add(32u, 128u);
-    } else if (max_kv_len >= 512u) {
-      add(256u, 512u);
-      add(256u, 256u);
-      add(128u, 512u);
-      add(128u, 256u);
-      add(128u, 128u);
-      add(64u, 128u);
-      add(32u, 128u);
-    } else if (max_kv_len <= 128u) {
-      add(256u, 128u);
-      add(128u, 128u);
-      add(64u, 128u);
-      add(32u, 128u);
-      add(16u, 128u);
-    } else {
-      add(256u, 256u);
-      add(128u, 256u);
-      add(128u, 128u);
-      add(64u, 128u);
-      add(32u, 128u);
-      add(16u, 128u);
-    }
-    // Fallback larger tile_k for extreme context lengths (> 32K) if needed
-    add(64u, 1024u);
-    add(16u, 1024u);
-    add(1u, 1024u);
-  }
-
-  for (const auto& [tq, tk] : cands) {
-    gaudirt::ops::AttentionConfig probe = base_cfg;
-    probe.q_len = max_q_len;
-    probe.kv_len = max_kv_len;
-    probe.q_start_offset = (probe.causal && max_kv_len >= max_q_len) ? (max_kv_len - max_q_len) : 0u;
-    probe.tile_q = tq;
-    probe.tile_k = tk;
-    try {
-      const auto ap = gaudirt::ops::AttentionPlan::plan(probe, sram_capacity_bytes);
-      if (ap.fits_graph_unit_budget()) {
-        return {tq, tk};
-      }
-    } catch (const std::invalid_argument&) {
-      // SRAM exceeded for this candidate; try smaller tile.
-    }
-  }
-  throw std::invalid_argument(
-      "FlashInferGaudi: no (tile_q, tile_k) fits inside remaining SRAM and L2 Gaudi2 GraphExec budget");
+  gaudirt::ops::AttentionConfig probe = base_cfg;
+  probe.q_len = max_q_len;
+  probe.kv_len = max_kv_len;
+  probe.q_start_offset =
+      (probe.causal && max_kv_len >= max_q_len) ? (max_kv_len - max_q_len) : 0u;
+  probe.tile_q = req_tile_q;
+  probe.tile_k = req_tile_k;
+  const auto ap = gaudirt::ops::AttentionPlan::plan_auto(probe, sram_capacity_bytes);
+  return {ap.tile_q, ap.tile_k};
 }
 
 }  // namespace

@@ -11,6 +11,7 @@ from ._capi import (
     FIG_KV_HND,
     FIG_KV_NHD,
     FigAddr,
+    FigDynamicPagedConfig,
     FigPlanRequest,
     FigPlanSummary,
     check_status,
@@ -931,3 +932,151 @@ class BatchDecodeWithPagedKVCacheWrapper(_BasePagedKVCacheWrapper):
 
     begin_forward = plan
     forward = _BasePagedKVCacheWrapper.run
+
+
+def paged_attention_with_kv_cache(
+    q: Any,
+    paged_kv_cache: Any,
+    block_tables: Any,
+    seq_lens: Any,
+    *,
+    out: Any = None,
+    kv_bucket_len: Optional[int] = None,
+    kv_layout: str = "NHD",
+    causal: bool = True,
+    sm_scale: Optional[float] = None,
+    window_left: int = -1,
+    logits_soft_cap: float = 0.0,
+    tile_q: int = 0,
+    tile_k: int = 0,
+    derive_q_start: bool = True,
+    q_start_offset: int = 0,
+    ctx: Optional[GaudiContext] = None,
+) -> Any:
+    """Device-dynamic bucketed Paged Attention reading `(block_tables, seq_lens)` on device.
+
+    Works identically in Eager mode and inside `with ctx.graph():` / `with torch.gaudi.graph():`
+    with zero host `plan()` calls and zero graph re-capture when `seq_lens` grow or physical
+    page IDs change within `kv_bucket_len`.
+
+    Shapes (NHD Q/Out):
+      - `q`: `[batch_size * q_len, num_qo_heads, head_dim]` (or `[batch_size, num_qo_heads, head_dim]` for decode) BF16
+      - `paged_kv_cache`: `(k_cache, v_cache)` in NHD `[num_pages, page_size, num_kv_heads, head_dim]`
+        or HND `[num_pages, num_kv_heads, page_size, head_dim]` BF16
+      - `block_tables`: `[batch_size, max_blocks_per_seq]` INT32 on device
+      - `seq_lens`: `[batch_size]` INT32 on device (each `seq_lens[b] <= kv_bucket_len`; `0` = padded slot)
+    """
+    from .ops import _check_tensor_meta, _resolve_operand
+
+    if not isinstance(paged_kv_cache, (tuple, list)) or len(paged_kv_cache) != 2:
+        raise ValueError("paged_attention_with_kv_cache: paged_kv_cache must be a (k_cache, v_cache) tuple")
+    k_cache, v_cache = paged_kv_cache
+
+    eff_ctx = ctx
+    if eff_ctx is None:
+        for cand in (q, k_cache, v_cache, block_tables, seq_lens, out):
+            if isinstance(cand, DeviceTensor):
+                eff_ctx = cand.ctx
+                break
+            if isinstance(cand, PatchParam):
+                eff_ctx = cand.ctx
+                break
+    if eff_ctx is None:
+        raise ValueError("paged_attention_with_kv_cache: ctx=GaudiContext required for external tensor views")
+
+    q_addr, q_shp, q_dt, q_nb, q_own = _resolve_operand(q, "q", eff_ctx)
+    kc_addr, kc_shp, kc_dt, kc_nb, kc_own = _resolve_operand(k_cache, "k_cache", eff_ctx)
+    vc_addr, vc_shp, vc_dt, vc_nb, vc_own = _resolve_operand(v_cache, "v_cache", eff_ctx)
+    bt_addr, bt_shp, bt_dt, bt_nb, bt_own = _resolve_operand(block_tables, "block_tables", eff_ctx)
+    sl_addr, sl_shp, sl_dt, sl_nb, sl_own = _resolve_operand(seq_lens, "seq_lens", eff_ctx)
+
+    if q_shp is None or len(q_shp) != 3:
+        raise ValueError(f"paged_attention_with_kv_cache: q must be 3D [total_q, Hq, D], got {q_shp}")
+    if kc_shp is None or len(kc_shp) != 4 or vc_shp != kc_shp:
+        raise ValueError(
+            f"paged_attention_with_kv_cache: k_cache/v_cache must be matching 4D tensors, got {kc_shp} vs {vc_shp}"
+        )
+    if bt_shp is None or len(bt_shp) != 2:
+        raise ValueError(f"paged_attention_with_kv_cache: block_tables must be 2D [B, max_blocks], got {bt_shp}")
+    if sl_shp is None or len(sl_shp) != 1:
+        raise ValueError(f"paged_attention_with_kv_cache: seq_lens must be 1D [B], got {sl_shp}")
+
+    batch_size = int(bt_shp[0])
+    max_blocks = int(bt_shp[1])
+    if batch_size <= 0 or max_blocks <= 0 or int(sl_shp[0]) != batch_size:
+        raise ValueError(
+            f"paged_attention_with_kv_cache: batch mismatch block_tables={bt_shp}, seq_lens={sl_shp}"
+        )
+    total_q, num_qo_heads, head_dim = int(q_shp[0]), int(q_shp[1]), int(q_shp[2])
+    if total_q <= 0 or (total_q % batch_size) != 0:
+        raise ValueError(
+            f"paged_attention_with_kv_cache: total_q={total_q} must be a positive multiple of batch_size={batch_size}"
+        )
+    q_len = total_q // batch_size
+
+    lay_code = _parse_kv_layout(kv_layout)
+    if lay_code == FIG_KV_HND:
+        max_num_pages, num_kv_heads, page_size, kv_d = (int(x) for x in kc_shp)
+    else:
+        max_num_pages, page_size, num_kv_heads, kv_d = (int(x) for x in kc_shp)
+    if kv_d != head_dim:
+        raise ValueError(f"paged_attention_with_kv_cache: head_dim mismatch q={head_dim} vs kv={kv_d}")
+
+    if int(window_left) < -1 or int(window_left) >= (1 << 31) - 1:
+        raise ValueError(f"paged_attention_with_kv_cache: window_left={window_left} out of range")
+    if int(tile_q) < 0 or int(tile_k) < 0 or int(q_start_offset) < 0:
+        raise ValueError("paged_attention_with_kv_cache: tile_q, tile_k, q_start_offset must be >= 0")
+    eff_bucket = int(max_blocks * page_size) if kv_bucket_len is None else int(kv_bucket_len)
+    if eff_bucket <= 0 or eff_bucket > (1 << 31) - 1:
+        raise ValueError(f"paged_attention_with_kv_cache: kv_bucket_len must be in [1, 2^31-1], got {eff_bucket}")
+
+    if out is None:
+        if eff_ctx.is_capturing:
+            raise ValueError("paged_attention_with_kv_cache: explicit out= tensor required during capture")
+        out = eff_ctx.empty((total_q, num_qo_heads, head_dim), dtype="bfloat16")
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
+
+    q_min_bytes = total_q * num_qo_heads * head_dim * 2
+    kv_min_bytes = max_num_pages * page_size * num_kv_heads * head_dim * 2
+    _check_tensor_meta("paged_attention_with_kv_cache", "q", q_shp, q_dt, q_nb, expected_dtype="bfloat16", min_bytes=q_min_bytes)
+    _check_tensor_meta("paged_attention_with_kv_cache", "k_cache", kc_shp, kc_dt, kc_nb, expected_dtype="bfloat16", min_bytes=kv_min_bytes)
+    _check_tensor_meta("paged_attention_with_kv_cache", "v_cache", vc_shp, vc_dt, vc_nb, expected_dtype="bfloat16", min_bytes=kv_min_bytes)
+    _check_tensor_meta("paged_attention_with_kv_cache", "block_tables", bt_shp, bt_dt, bt_nb, expected_dtype="int32", min_bytes=batch_size * max_blocks * 4)
+    _check_tensor_meta("paged_attention_with_kv_cache", "seq_lens", sl_shp, sl_dt, sl_nb, expected_dtype="int32", min_bytes=batch_size * 4)
+    _check_tensor_meta("paged_attention_with_kv_cache", "out", o_shp, o_dt, o_nb, expected_dtype="bfloat16", expected_numel=total_q * num_qo_heads * head_dim, min_bytes=q_min_bytes)
+
+    cfg = FigDynamicPagedConfig(
+        batch_size=batch_size,
+        q_len=q_len,
+        kv_bucket_len=eff_bucket,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        max_num_pages=max_num_pages,
+        max_blocks_per_seq=max_blocks,
+        kv_layout=lay_code,
+        causal=1 if causal else 0,
+        window_left=int(window_left),
+        logits_soft_cap=float(logits_soft_cap),
+        has_sm_scale=0 if sm_scale is None else 1,
+        sm_scale=0.0 if sm_scale is None else float(sm_scale),
+        tile_q=int(tile_q),
+        tile_k=int(tile_k),
+        derive_q_start=1 if derive_q_start else 0,
+        q_start_offset=int(q_start_offset),
+    )
+    check_status(
+        get_lib().fig_paged_attention_dynamic(
+            eff_ctx.handle,
+            ctypes.byref(cfg),
+            q_addr,
+            kc_addr,
+            vc_addr,
+            bt_addr,
+            sl_addr,
+            o_addr,
+        )
+    )
+    eff_ctx._pin_op_owners((q_own, kc_own, vc_own, bt_own, sl_own, o_own))
+    return out
