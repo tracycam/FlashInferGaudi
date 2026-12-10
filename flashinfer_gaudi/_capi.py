@@ -17,6 +17,23 @@ FIG_DTYPE_BF16 = 0
 FIG_DTYPE_FP32 = 1
 FIG_DTYPE_INT32 = 2
 FIG_DTYPE_UINT8 = 3
+FIG_DTYPE_FP8_143 = 4
+
+FIG_MOE_QUANT_BF16 = 0
+FIG_MOE_QUANT_BLOCK_FP8_128 = 1
+FIG_MOE_QUANT_MXFP4 = 2
+
+FIG_MOE_SCORING_SOFTMAX = 0
+FIG_MOE_SCORING_SIGMOID = 1
+FIG_MOE_SCORING_SQRT_SOFTPLUS = 2
+
+FIG_MOE_ACT_SILU = 0
+FIG_MOE_ACT_SILU_OAI = 1
+FIG_MOE_ACT_GELU_TANH = 2
+
+FIG_MOE_EXEC_AUTO = 0
+FIG_MOE_EXEC_VPU_STREAMING = 1
+FIG_MOE_EXEC_HYBRID_MME = 2
 
 FIG_KV_NHD = 0
 FIG_KV_HND = 1
@@ -166,6 +183,46 @@ class FigDeltaWyPlanInfo(ctypes.Structure):
     ]
 
 
+class FigMoeConfig(ctypes.Structure):
+    _fields_ = [
+        ("num_tokens", ctypes.c_uint32),
+        ("hidden_dim", ctypes.c_uint32),
+        ("inter_dim", ctypes.c_uint32),
+        ("num_experts", ctypes.c_uint32),
+        ("top_k", ctypes.c_uint32),
+        ("local_begin", ctypes.c_uint32),
+        ("local_experts", ctypes.c_uint32),
+        ("quant_mode", ctypes.c_uint32),
+        ("scoring_mode", ctypes.c_uint32),
+        ("act_mode", ctypes.c_uint32),
+        ("exec_mode", ctypes.c_uint32),
+        ("mme_capacity", ctypes.c_uint32),
+        ("renormalize", ctypes.c_uint32),
+        ("routed_scale", ctypes.c_float),
+        ("clamp_limit", ctypes.c_float),
+        ("out_dtype", ctypes.c_uint32),
+    ]
+
+
+class FigMoePlanInfo(ctypes.Structure):
+    _fields_ = [
+        ("resolved_mode", ctypes.c_uint32),
+        ("local_experts", ctypes.c_uint32),
+        ("max_pairs", ctypes.c_uint32),
+        ("max_groups", ctypes.c_uint32),
+        ("i_pad", ctypes.c_uint32),
+        ("h_pad", ctypes.c_uint32),
+        ("mme_cap", ctypes.c_uint32),
+        ("mme_num_tiles", ctypes.c_uint32),
+        ("mme_zero_overflow", ctypes.c_uint32),
+        ("mme_chunk_experts", ctypes.c_uint32),
+        ("workspace_bytes", ctypes.c_uint64),
+        ("sram_workspace_bytes", ctypes.c_uint64),
+        ("fits_in_sram", ctypes.c_uint32),
+        ("uses_split_sram", ctypes.c_uint32),
+    ]
+
+
 _LIB: Optional[ctypes.CDLL] = None
 
 
@@ -240,6 +297,13 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(FigDeltaWyPlanInfo),
     ]
     lib.fig_delta_rule_wy_plan_query.restype = i32
+
+    lib.fig_moe_plan_query.argtypes = [
+        ctypes.POINTER(FigMoeConfig),
+        u64,
+        ctypes.POINTER(FigMoePlanInfo),
+    ]
+    lib.fig_moe_plan_query.restype = i32
 
     if lib.fig_has_device_support() == 1:
         lib.fig_context_create.argtypes = [u32, cstr, cstr, cstr, pvp]
@@ -454,6 +518,38 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             u32, u32, u32,
         ]
         lib.fig_residual_add.restype = i32
+
+        lib.fig_fused_add_rms_norm.argtypes = [
+            vp, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32, u32, f32, f32,
+        ]
+        lib.fig_fused_add_rms_norm.restype = i32
+
+        lib.fig_rotary_pos.argtypes = [
+            vp, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32, u32, u32, u32, u32, u32, u32,
+        ]
+        lib.fig_rotary_pos.restype = i32
+
+        lib.fig_swiglu.argtypes = [
+            vp, FigAddr, FigAddr,
+            u32, u32, u32,
+        ]
+        lib.fig_swiglu.restype = i32
+
+        lib.fig_gated_mul_add.argtypes = [
+            vp, FigAddr, FigAddr, FigAddr, FigAddr,
+            u32, u32, u32, u32, u32, u32,
+        ]
+        lib.fig_gated_mul_add.restype = i32
+
+        lib.fig_moe_block.argtypes = [
+            vp,
+            ctypes.POINTER(FigMoeConfig),
+            FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+        ]
+        lib.fig_moe_block.restype = i32
 
 
 def get_lib() -> ctypes.CDLL:

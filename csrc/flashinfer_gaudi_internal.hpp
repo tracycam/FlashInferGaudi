@@ -4,6 +4,7 @@
 #include "flashinfer_gaudi_capi.h"
 #include "gaudirt/ops/attention_plan.hpp"
 #include "gaudirt/ops/linear_attn_plan.hpp"
+#include "gaudirt/ops/moe_plan.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -49,6 +50,9 @@ gaudirt::DType parse_fig_dtype(uint32_t dt, const char* op_name);
 
 gaudirt::ops::DeltaRuleConfig parse_delta_rule_config(
     const fig_delta_rule_config_t& cfg, const char* op_name);
+
+gaudirt::ops::MoeConfig parse_moe_config(
+    const fig_moe_config_t& cfg, const char* op_name);
 
 #ifdef FLASHINFER_GAUDI_WITH_DEVICE
 

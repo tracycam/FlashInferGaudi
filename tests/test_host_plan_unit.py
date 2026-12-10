@@ -940,3 +940,208 @@ def test_recording_stub_shared_context_plan_reuse_and_graph_capture(monkeypatch)
     ctx_b.close()
     ctx.close()
     ctx_other.close()
+
+
+def test_host_moe_plan_query_bf16_and_mxfp4():
+    # 1. Real 512-expert BF16 MoE geometry (H=2560, I=640, E=512, top_k=10):
+    p_dec = fig.moe_plan(
+        num_tokens=1, hidden_dim=2560, inter_dim=640, num_experts=512, top_k=10,
+        quant_mode="bf16", scoring_mode="softmax", act_mode="silu", exec_mode="auto",
+    )
+    assert p_dec.resolved_mode == "vpu_streaming"
+    assert p_dec.local_experts == 512
+    assert p_dec.fits_in_sram is True
+    assert p_dec.sram_workspace_bytes <= 48 * 1024 * 1024
+
+    p_pre = fig.moe_plan(
+        num_tokens=128, hidden_dim=2560, inter_dim=640, num_experts=512, top_k=10,
+        quant_mode="bf16", scoring_mode="softmax", act_mode="silu", exec_mode="auto",
+    )
+    assert p_pre.local_experts == 512
+    assert p_pre.workspace_bytes > 0
+
+    # 2. Real 384-expert OCP MXFP4 MoE geometry (H=5120, I=2304, E=384, top_k=6, SqrtSoftplus):
+    p_mx_dec = fig.moe_plan(
+        num_tokens=1, hidden_dim=5120, inter_dim=2304, num_experts=384, top_k=6,
+        quant_mode="mxfp4", scoring_mode="sqrt_softplus", act_mode="silu",
+        exec_mode="auto", routed_scale=1.5, clamp_limit=10.0,
+    )
+    assert p_mx_dec.resolved_mode == "vpu_streaming"
+    assert p_mx_dec.fits_in_sram is True
+
+    p_mx_pre = fig.moe_plan(
+        num_tokens=128, hidden_dim=5120, inter_dim=2304, num_experts=384, top_k=6,
+        local_begin=0, local_experts=64,
+        quant_mode="mxfp4", scoring_mode="sqrt_softplus", act_mode="silu",
+        exec_mode="hybrid_mme", routed_scale=1.5, clamp_limit=10.0,
+    )
+    assert p_mx_pre.resolved_mode == "hybrid_mme"
+    assert p_mx_pre.local_experts == 64
+    assert p_mx_pre.mme_cap > 0 and p_mx_pre.mme_num_tiles > 0
+
+    # 3. Fail-fast validation guards
+    with pytest.raises(ValueError):
+        fig.moe_plan(1, 2560, 640, 512, 10, quant_mode="bad_quant")
+    with pytest.raises(ValueError):
+        fig.moe_plan(1, 2560, 640, 512, 10, scoring_mode="bad_score")
+    with pytest.raises(ValueError):
+        fig.moe_plan(1, 2560, 640, 512, 0)
+    with pytest.raises(ValueError):
+        fig.moe_plan(1, 2560, 640, 512, 10, clamp_limit=-1.0)
+    with pytest.raises(ValueError):
+        fig.moe_plan(1, 2560, 640, 512, 10, local_begin=500, local_experts=32)
+
+
+def test_recording_stub_new_composable_ops_validation(monkeypatch):
+    """Pure-host recording stub verifying metadata validation & C-ABI dispatch for
+    fused_add_rms_norm, rotary_pos, swiglu, gated_mul_add, and moe_block.
+    """
+    calls: list[tuple] = []
+    state = {"next_addr": 0x30000000, "next_handle": 1, "bufs": {}}
+
+    class OpStubLib:
+        def fig_has_device_support(self):
+            return 1
+
+        def fig_last_error(self):
+            return b"stub error"
+
+        def fig_context_create(self, mod_id, aot, inc, cache, out_ptr):
+            out_ptr._obj.value = 1
+            return _capi.FIG_OK
+
+        def fig_context_destroy(self, ctx):
+            pass
+
+        def fig_context_id(self, ctx):
+            return 1
+
+        def fig_context_module_id(self, ctx):
+            return 2
+
+        def fig_context_handle_count(self, ctx):
+            return 1
+
+        def fig_context_sync(self, ctx):
+            return _capi.FIG_OK
+
+        def fig_context_last_submit_seq(self, ctx):
+            return len(calls)
+
+        def fig_context_poll_completed_seq(self, ctx):
+            return len(calls)
+
+        def fig_context_sram_capacity(self, ctx):
+            return 48 * 1024 * 1024
+
+        def fig_context_sram_used(self, ctx):
+            return 0
+
+        def fig_context_is_capturing(self, ctx):
+            return 0
+
+        def fig_buffer_alloc(self, ctx, size, out_ptr):
+            sz = int(size.value if hasattr(size, "value") else size)
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            addr = state["next_addr"]
+            state["next_addr"] += ((sz + 4095) // 4096) * 4096
+            state["bufs"][h] = (addr, sz)
+            out_ptr._obj.value = h
+            return _capi.FIG_OK
+
+        def fig_buffer_free(self, handle):
+            pass
+
+        def fig_buffer_addr(self, handle):
+            return state["bufs"][int(handle.value)][0]
+
+        def fig_buffer_size(self, handle):
+            return state["bufs"][int(handle.value)][1]
+
+        def fig_fused_add_rms_norm(self, ctx, x, r, g, ro, no, rows, cols, eps, wo):
+            calls.append(("fused_add_rms_norm", int(rows.value), int(cols.value), float(wo.value)))
+            return _capi.FIG_OK
+
+        def fig_rotary_pos(self, ctx, q, k, p, cs, qo, ko, t, hq, hkv, d, rd, mp, neox):
+            calls.append(("rotary_pos", int(t.value), int(hq.value), int(hkv.value), int(d.value), int(rd.value), int(neox.value)))
+            return _capi.FIG_OK
+
+        def fig_swiglu(self, ctx, gu, out, rows, inter, dt):
+            calls.append(("swiglu", int(rows.value), int(inter.value), int(dt.value)))
+            return _capi.FIG_OK
+
+        def fig_gated_mul_add(self, ctx, x, g, r, out, rows, cols, sig, row_sc, dt, gdt):
+            calls.append(("gated_mul_add", int(rows.value), int(cols.value), int(sig.value), int(row_sc.value), int(r.addr != 0)))
+            return _capi.FIG_OK
+
+        def fig_moe_block(self, ctx, cfg_p, x, wr, cb, w13, w13s, w2, w2s, res, out, ws):
+            c = cfg_p._obj
+            calls.append(("moe_block", int(c.num_tokens), int(c.hidden_dim), int(c.inter_dim), int(c.num_experts), int(c.top_k), int(c.quant_mode)))
+            return _capi.FIG_OK
+
+    stub = OpStubLib()
+    for mod in (_capi, "flashinfer_gaudi.device", "flashinfer_gaudi.ops"):
+        if isinstance(mod, str):
+            monkeypatch.setattr(f"{mod}.get_lib", lambda: stub)
+        else:
+            monkeypatch.setattr(mod, "get_lib", lambda: stub)
+    monkeypatch.setattr(_capi, "has_device_support", lambda: True)
+    monkeypatch.setattr("flashinfer_gaudi.device.has_device_support", lambda: True)
+
+    ctx = GaudiContext(module_id=2)
+    x = ctx.empty((4, 256), dtype="bfloat16")
+    res = ctx.empty((4, 256), dtype="bfloat16")
+    gamma = ctx.empty((256,), dtype="bfloat16")
+    norm = ctx.empty((4, 256), dtype="bfloat16")
+    fig.fused_add_rms_norm(x, res, gamma, res, norm, eps=1e-6, weight_offset=1.0)
+    assert calls[-1] == ("fused_add_rms_norm", 4, 256, 1.0)
+    with pytest.raises(ValueError, match="gamma must have dtype bfloat16"):
+        fig.fused_add_rms_norm(x, res, ctx.empty((256,), dtype="float32"), res, norm)
+
+    q = ctx.empty((4, 8, 256), dtype="bfloat16")
+    k = ctx.empty((4, 2, 256), dtype="bfloat16")
+    pos = ctx.empty((4,), dtype="int32")
+    cs = ctx.empty((128, 64), dtype="bfloat16")
+    fig.rotary_pos(q, k, pos, cs)
+    assert calls[-1] == ("rotary_pos", 4, 8, 2, 256, 64, 1)
+    with pytest.raises(ValueError, match="positions must have dtype int32"):
+        fig.rotary_pos(q, k, ctx.empty((4,), dtype="float32"), cs)
+
+    gu = ctx.empty((4, 256), dtype="bfloat16")
+    act = ctx.empty((4, 128), dtype="bfloat16")
+    fig.swiglu(gu, act)
+    assert calls[-1] == ("swiglu", 4, 128, _capi.FIG_DTYPE_BF16)
+    with pytest.raises(ValueError, match="gate_up"):
+        fig.swiglu(ctx.empty((4, 128), dtype="bfloat16"), act)
+
+    g_2d = ctx.empty((4, 256), dtype="bfloat16")
+    g_row = ctx.empty((4, 1), dtype="float32")
+    fig.gated_mul_add(x, g_2d, norm, sigmoid_gate=True)
+    assert calls[-1] == ("gated_mul_add", 4, 256, 1, 0, 0)
+    fig.gated_mul_add(x, g_row, norm, residual=res, sigmoid_gate=True)
+    assert calls[-1] == ("gated_mul_add", 4, 256, 1, 1, 1)
+    with pytest.raises(ValueError, match="gate"):
+        fig.gated_mul_add(x, ctx.empty((4, 8), dtype="bfloat16"), norm, gate_is_row_scalar=False)
+
+    # MoE BF16 & MXFP4 validation
+    wr = ctx.empty((8, 256), dtype="bfloat16")
+    w13_bf = ctx.empty((8, 256, 256), dtype="bfloat16")
+    w2_bf = ctx.empty((8, 128, 256), dtype="bfloat16")
+    fig.moe_block(x, wr, w13_bf, w2_bf, norm, top_k=2, residual=res, quant_mode="bf16")
+    assert calls[-1] == ("moe_block", 4, 256, 128, 8, 2, _capi.FIG_MOE_QUANT_BF16)
+
+    w13_mx = ctx.empty((8, 256, 128), dtype="uint8")
+    w13s_mx = ctx.empty((8, 8, 256), dtype="uint8")
+    w2_mx = ctx.empty((8, 128, 128), dtype="uint8")
+    w2s_mx = ctx.empty((8, 4, 256), dtype="uint8")
+    fig.moe_block(
+        x, wr, w13_mx, w2_mx, norm, top_k=2,
+        w13_scale=w13s_mx, w2_scale=w2s_mx, quant_mode="mxfp4",
+        scoring_mode="sqrt_softplus", routed_scale=1.5, clamp_limit=10.0,
+    )
+    assert calls[-1] == ("moe_block", 4, 256, 128, 8, 2, _capi.FIG_MOE_QUANT_MXFP4)
+    with pytest.raises(ValueError, match="w13_scale and w2_scale are required"):
+        fig.moe_block(x, wr, w13_mx, w2_mx, norm, top_k=2, quant_mode="mxfp4")
+
+    ctx.close()

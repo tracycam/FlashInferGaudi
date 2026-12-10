@@ -140,6 +140,8 @@ gaudirt::DType parse_fig_dtype(uint32_t dt, const char* op_name) {
       return gaudirt::DType::INT32;
     case FIG_DTYPE_UINT8:
       return gaudirt::DType::UINT8;
+    case FIG_DTYPE_FP8_143:
+      return gaudirt::DType::FP8_143;
     default:
       throw std::invalid_argument(std::string(op_name) + ": unsupported fig_dtype_t value");
   }
@@ -178,6 +180,89 @@ gaudirt::ops::DeltaRuleConfig parse_delta_rule_config(
     out.q_scale = cfg.q_scale;
   }
   out.pad_slot_id = cfg.pad_slot_id;
+  return out;
+}
+
+gaudirt::ops::MoeConfig parse_moe_config(
+    const fig_moe_config_t& cfg, const char* op_name) {
+  gaudirt::ops::MoeConfig out{};
+  out.num_tokens = cfg.num_tokens;
+  out.hidden_dim = cfg.hidden_dim;
+  out.inter_dim = cfg.inter_dim;
+  out.num_experts = cfg.num_experts;
+  out.top_k = cfg.top_k;
+  out.local_begin = cfg.local_begin;
+  out.local_experts = cfg.local_experts;
+
+  switch (cfg.quant_mode) {
+    case FIG_MOE_QUANT_BF16:
+      out.quant_mode = gaudirt::ops::MoeQuantMode::BF16;
+      break;
+    case FIG_MOE_QUANT_BLOCK_FP8_128:
+      out.quant_mode = gaudirt::ops::MoeQuantMode::BlockFP8_128;
+      break;
+    case FIG_MOE_QUANT_MXFP4:
+      out.quant_mode = gaudirt::ops::MoeQuantMode::MXFP4;
+      break;
+    default:
+      throw std::invalid_argument(std::string(op_name) + ": invalid quant_mode");
+  }
+  switch (cfg.scoring_mode) {
+    case FIG_MOE_SCORING_SOFTMAX:
+      out.scoring_mode = gaudirt::ops::MoeScoringMode::Softmax;
+      break;
+    case FIG_MOE_SCORING_SIGMOID:
+      out.scoring_mode = gaudirt::ops::MoeScoringMode::Sigmoid;
+      break;
+    case FIG_MOE_SCORING_SQRT_SOFTPLUS:
+      out.scoring_mode = gaudirt::ops::MoeScoringMode::SqrtSoftplus;
+      break;
+    default:
+      throw std::invalid_argument(std::string(op_name) + ": invalid scoring_mode");
+  }
+  switch (cfg.act_mode) {
+    case FIG_MOE_ACT_SILU:
+      out.act_mode = gaudirt::ops::MoeActMode::SiLU;
+      break;
+    case FIG_MOE_ACT_SILU_OAI:
+      out.act_mode = gaudirt::ops::MoeActMode::SiLU_OAI;
+      break;
+    case FIG_MOE_ACT_GELU_TANH:
+      out.act_mode = gaudirt::ops::MoeActMode::GeLU_Tanh;
+      break;
+    default:
+      throw std::invalid_argument(std::string(op_name) + ": invalid act_mode");
+  }
+  switch (cfg.exec_mode) {
+    case FIG_MOE_EXEC_AUTO:
+      out.exec_mode = gaudirt::ops::MoeExecMode::Auto;
+      break;
+    case FIG_MOE_EXEC_VPU_STREAMING:
+      out.exec_mode = gaudirt::ops::MoeExecMode::VpuStreaming;
+      break;
+    case FIG_MOE_EXEC_HYBRID_MME:
+      out.exec_mode = gaudirt::ops::MoeExecMode::HybridMme;
+      break;
+    default:
+      throw std::invalid_argument(std::string(op_name) + ": invalid exec_mode");
+  }
+  out.mme_capacity = cfg.mme_capacity;
+  if (cfg.renormalize != 0u && cfg.renormalize != 1u) {
+    throw std::invalid_argument(std::string(op_name) + ": renormalize must be 0 or 1");
+  }
+  out.renormalize = (cfg.renormalize == 1u);
+  if (!std::isfinite(cfg.routed_scale)) {
+    throw std::invalid_argument(std::string(op_name) + ": routed_scale must be finite");
+  }
+  out.routed_scale = cfg.routed_scale;
+  if (!std::isfinite(cfg.clamp_limit) || cfg.clamp_limit < 0.0f) {
+    throw std::invalid_argument(std::string(op_name) + ": clamp_limit must be finite and >= 0");
+  }
+  out.clamp_limit = cfg.clamp_limit;
+  out.out_dtype = parse_fig_dtype(cfg.out_dtype, op_name);
+  if (out.out_dtype != gaudirt::DType::BF16 && out.out_dtype != gaudirt::DType::FP32) {
+    throw std::invalid_argument(std::string(op_name) + ": out_dtype must be BF16 or FP32");
+  }
   return out;
 }
 
@@ -581,6 +666,44 @@ int32_t fig_delta_rule_wy_plan_query(const fig_delta_rule_config_t* cfg,
     out_info->total_tpc_ops = static_cast<uint64_t>(plan.total_tpc_ops);
     out_info->total_mme_ops = static_cast<uint64_t>(plan.total_mme_ops);
     out_info->fits_graph_budget = plan.fits_graph_budget ? 1u : 0u;
+    return FIG_OK;
+  } catch (const std::exception& e) {
+    return flashinfer_gaudi::detail::translate_exception(e);
+  }
+}
+
+int32_t fig_moe_plan_query(const fig_moe_config_t* cfg,
+                           uint64_t sram_capacity_bytes,
+                           fig_moe_plan_info_t* out_info) {
+  flashinfer_gaudi::detail::clear_last_error();
+  if (!cfg || !out_info) {
+    flashinfer_gaudi::detail::set_last_error("fig_moe_plan_query: null argument");
+    return FIG_ERR_INVALID_ARG;
+  }
+  try {
+    const auto mcfg = flashinfer_gaudi::detail::parse_moe_config(*cfg, "fig_moe_plan_query");
+    const size_t sram_cap =
+        (sram_capacity_bytes > 0ull)
+            ? static_cast<size_t>(sram_capacity_bytes)
+            : static_cast<size_t>(flashinfer_gaudi::detail::kDefaultSramBytes);
+    const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram_cap);
+    out_info->resolved_mode =
+        (plan.resolved_mode == gaudirt::ops::MoeExecMode::HybridMme)
+            ? FIG_MOE_EXEC_HYBRID_MME
+            : FIG_MOE_EXEC_VPU_STREAMING;
+    out_info->local_experts = plan.local_experts;
+    out_info->max_pairs = plan.max_pairs;
+    out_info->max_groups = plan.max_groups;
+    out_info->i_pad = plan.i_pad;
+    out_info->h_pad = plan.h_pad;
+    out_info->mme_cap = plan.mme_cap;
+    out_info->mme_num_tiles = plan.mme_num_tiles;
+    out_info->mme_zero_overflow = plan.mme_zero_overflow ? 1u : 0u;
+    out_info->mme_chunk_experts = plan.mme_chunk_experts;
+    out_info->workspace_bytes = static_cast<uint64_t>(plan.workspace_bytes);
+    out_info->sram_workspace_bytes = static_cast<uint64_t>(plan.sram_workspace_bytes);
+    out_info->fits_in_sram = plan.fits_in_sram ? 1u : 0u;
+    out_info->uses_split_sram = plan.uses_split_sram ? 1u : 0u;
     return FIG_OK;
   } catch (const std::exception& e) {
     return flashinfer_gaudi::detail::translate_exception(e);

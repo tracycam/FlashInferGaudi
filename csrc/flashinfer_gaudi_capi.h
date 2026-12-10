@@ -24,7 +24,32 @@ typedef enum fig_dtype_t {
   FIG_DTYPE_FP32 = 1,
   FIG_DTYPE_INT32 = 2,
   FIG_DTYPE_UINT8 = 3,
+  FIG_DTYPE_FP8_143 = 4,
 } fig_dtype_t;
+
+typedef enum fig_moe_quant_mode_t {
+  FIG_MOE_QUANT_BF16 = 0,
+  FIG_MOE_QUANT_BLOCK_FP8_128 = 1,
+  FIG_MOE_QUANT_MXFP4 = 2,
+} fig_moe_quant_mode_t;
+
+typedef enum fig_moe_scoring_mode_t {
+  FIG_MOE_SCORING_SOFTMAX = 0,
+  FIG_MOE_SCORING_SIGMOID = 1,
+  FIG_MOE_SCORING_SQRT_SOFTPLUS = 2,
+} fig_moe_scoring_mode_t;
+
+typedef enum fig_moe_act_mode_t {
+  FIG_MOE_ACT_SILU = 0,
+  FIG_MOE_ACT_SILU_OAI = 1,
+  FIG_MOE_ACT_GELU_TANH = 2,
+} fig_moe_act_mode_t;
+
+typedef enum fig_moe_exec_mode_t {
+  FIG_MOE_EXEC_AUTO = 0,
+  FIG_MOE_EXEC_VPU_STREAMING = 1,
+  FIG_MOE_EXEC_HYBRID_MME = 2,
+} fig_moe_exec_mode_t;
 
 typedef enum fig_kv_layout_t {
   FIG_KV_NHD = 0,  // [num_pages, page_size, num_kv_heads, head_dim]
@@ -166,6 +191,42 @@ typedef struct fig_delta_wy_plan_info_t {
   uint32_t fits_graph_budget;
 } fig_delta_wy_plan_info_t;
 
+typedef struct fig_moe_config_t {
+  uint32_t num_tokens;
+  uint32_t hidden_dim;
+  uint32_t inter_dim;
+  uint32_t num_experts;
+  uint32_t top_k;
+  uint32_t local_begin;
+  uint32_t local_experts;  // 0 = num_experts (full single-card MoE)
+  uint32_t quant_mode;     // fig_moe_quant_mode_t
+  uint32_t scoring_mode;   // fig_moe_scoring_mode_t
+  uint32_t act_mode;       // fig_moe_act_mode_t
+  uint32_t exec_mode;      // fig_moe_exec_mode_t
+  uint32_t mme_capacity;   // 0 = auto
+  uint32_t renormalize;    // 0 or 1
+  float routed_scale;
+  float clamp_limit;       // <= 0 disabled
+  uint32_t out_dtype;      // FIG_DTYPE_BF16 or FIG_DTYPE_FP32
+} fig_moe_config_t;
+
+typedef struct fig_moe_plan_info_t {
+  uint32_t resolved_mode;       // fig_moe_exec_mode_t
+  uint32_t local_experts;
+  uint32_t max_pairs;
+  uint32_t max_groups;
+  uint32_t i_pad;
+  uint32_t h_pad;
+  uint32_t mme_cap;
+  uint32_t mme_num_tiles;
+  uint32_t mme_zero_overflow;   // 0 or 1
+  uint32_t mme_chunk_experts;
+  uint64_t workspace_bytes;
+  uint64_t sram_workspace_bytes;
+  uint32_t fits_in_sram;        // 0 or 1
+  uint32_t uses_split_sram;     // 0 or 1
+} fig_moe_plan_info_t;
+
 typedef struct fig_host_plan_t fig_host_plan_t;
 typedef struct fig_context_t fig_context_t;
 typedef struct fig_buffer_t fig_buffer_t;
@@ -217,6 +278,12 @@ int32_t fig_delta_rule_wy_plan_query(const fig_delta_rule_config_t* cfg,
                                      uint32_t batch_size,
                                      uint64_t sram_capacity_bytes,
                                      fig_delta_wy_plan_info_t* out_info);
+
+// Pure-host query of GaudiRT MoE execution plan (engine selection, SRAM/HBM workspace sizes).
+// Pass sram_capacity_bytes == 0 to use the default 48 MiB SRAM capacity.
+int32_t fig_moe_plan_query(const fig_moe_config_t* cfg,
+                           uint64_t sram_capacity_bytes,
+                           fig_moe_plan_info_t* out_info);
 
 // =============================================================================
 // Single-Card Gaudi2 Shared Native Context & Execution API
@@ -504,6 +571,64 @@ int32_t fig_residual_add(fig_context_t* ctx,
                          uint32_t rows,
                          uint32_t cols,
                          uint32_t dtype);
+
+int32_t fig_fused_add_rms_norm(fig_context_t* ctx,
+                               fig_addr_t x,
+                               fig_addr_t residual,
+                               fig_addr_t gamma,
+                               fig_addr_t residual_out,
+                               fig_addr_t norm_out,
+                               uint32_t rows,
+                               uint32_t cols,
+                               float eps,
+                               float weight_offset);
+
+int32_t fig_rotary_pos(fig_context_t* ctx,
+                       fig_addr_t query,
+                       fig_addr_t key,
+                       fig_addr_t positions,
+                       fig_addr_t cos_sin_cache,
+                       fig_addr_t query_out,
+                       fig_addr_t key_out,
+                       uint32_t num_tokens,
+                       uint32_t num_q_heads,
+                       uint32_t num_kv_heads,
+                       uint32_t head_dim,
+                       uint32_t rotary_dim,
+                       uint32_t max_pos,
+                       uint32_t is_neox);
+
+int32_t fig_swiglu(fig_context_t* ctx,
+                   fig_addr_t gate_up,
+                   fig_addr_t out,
+                   uint32_t rows,
+                   uint32_t inter_dim,
+                   uint32_t dtype);
+
+int32_t fig_gated_mul_add(fig_context_t* ctx,
+                          fig_addr_t x,
+                          fig_addr_t gate,
+                          fig_addr_t residual,
+                          fig_addr_t out,
+                          uint32_t rows,
+                          uint32_t cols,
+                          uint32_t sigmoid_gate,
+                          uint32_t gate_is_row_scalar,
+                          uint32_t dtype,
+                          uint32_t gate_dtype);
+
+int32_t fig_moe_block(fig_context_t* ctx,
+                      const fig_moe_config_t* cfg,
+                      fig_addr_t x_bf16,
+                      fig_addr_t w_router_bf16,
+                      fig_addr_t correction_bias,
+                      fig_addr_t w13,
+                      fig_addr_t w13_scale,
+                      fig_addr_t w2,
+                      fig_addr_t w2_scale,
+                      fig_addr_t residual,
+                      fig_addr_t out,
+                      fig_addr_t hbm_workspace);
 
 #ifdef __cplusplus
 }  // extern "C"

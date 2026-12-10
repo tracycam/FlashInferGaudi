@@ -516,4 +516,254 @@ int32_t fig_residual_add(fig_context_t* ctx,
   }
 }
 
+int32_t fig_fused_add_rms_norm(fig_context_t* ctx,
+                               fig_addr_t x,
+                               fig_addr_t residual,
+                               fig_addr_t gamma,
+                               fig_addr_t residual_out,
+                               fig_addr_t norm_out,
+                               uint32_t rows,
+                               uint32_t cols,
+                               float eps,
+                               float weight_offset) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("fig_fused_add_rms_norm: ctx is null");
+    return FIG_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    check_eager_refs(c, {x, residual, gamma, residual_out, norm_out}, "fig_fused_add_rms_norm");
+    if (!std::isfinite(eps) || eps < 0.0f || !std::isfinite(weight_offset)) {
+      throw std::invalid_argument(
+          "fig_fused_add_rms_norm: eps must be finite >= 0 and weight_offset finite");
+    }
+    gaudirt::ops::fused_add_rms_norm(
+        c.stream, c.cache,
+        to_addr_ref(x), to_addr_ref(residual), to_addr_ref(gamma),
+        to_addr_ref(residual_out), to_addr_ref(norm_out),
+        rows, cols, eps, weight_offset);
+
+    const size_t x_bytes = checked_mul_sz(checked_mul_sz(rows, cols, "fused_add_rms_norm"), 2u, "fused_add_rms_norm");
+    const size_t g_bytes = checked_mul_sz(cols, 2u, "fused_add_rms_norm");
+    c.track_op_operands(
+        {{x, x_bytes}, {residual, x_bytes}, {gamma, g_bytes}},
+        {{residual_out, x_bytes}, {norm_out, x_bytes}});
+    return FIG_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t fig_rotary_pos(fig_context_t* ctx,
+                       fig_addr_t query,
+                       fig_addr_t key,
+                       fig_addr_t positions,
+                       fig_addr_t cos_sin_cache,
+                       fig_addr_t query_out,
+                       fig_addr_t key_out,
+                       uint32_t num_tokens,
+                       uint32_t num_q_heads,
+                       uint32_t num_kv_heads,
+                       uint32_t head_dim,
+                       uint32_t rotary_dim,
+                       uint32_t max_pos,
+                       uint32_t is_neox) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("fig_rotary_pos: ctx is null");
+    return FIG_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    check_eager_refs(c, {query, key, positions, cos_sin_cache, query_out, key_out}, "fig_rotary_pos");
+    if (is_neox > 1u) {
+      throw std::invalid_argument("fig_rotary_pos: is_neox must be 0 or 1");
+    }
+    gaudirt::ops::rotary_pos(
+        c.stream, c.cache,
+        to_addr_ref(query), to_addr_ref(key),
+        to_addr_ref(positions), to_addr_ref(cos_sin_cache),
+        to_addr_ref(query_out), to_addr_ref(key_out),
+        num_tokens, num_q_heads, num_kv_heads,
+        head_dim, rotary_dim, max_pos, is_neox == 1u);
+
+    const size_t q_bytes = checked_mul_sz(
+        checked_mul_sz(num_tokens, checked_mul_sz(num_q_heads, head_dim, "rotary_pos"), "rotary_pos"),
+        2u, "rotary_pos");
+    const size_t k_bytes = checked_mul_sz(
+        checked_mul_sz(num_tokens, checked_mul_sz(num_kv_heads, head_dim, "rotary_pos"), "rotary_pos"),
+        2u, "rotary_pos");
+    const size_t pos_bytes = checked_mul_sz(num_tokens, 4u, "rotary_pos");
+    const size_t cs_bytes = checked_mul_sz(
+        checked_mul_sz(max_pos, rotary_dim, "rotary_pos"), 2u, "rotary_pos");
+    c.track_op_operands(
+        {{query, q_bytes}, {key, k_bytes}, {positions, pos_bytes}, {cos_sin_cache, cs_bytes}},
+        {{query_out, q_bytes}, {key_out, k_bytes}});
+    return FIG_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t fig_swiglu(fig_context_t* ctx,
+                   fig_addr_t gate_up,
+                   fig_addr_t out,
+                   uint32_t rows,
+                   uint32_t inter_dim,
+                   uint32_t dtype) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("fig_swiglu: ctx is null");
+    return FIG_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    check_eager_refs(c, {gate_up, out}, "fig_swiglu");
+    const auto dt = parse_fig_dtype(dtype, "fig_swiglu");
+    gaudirt::ops::swiglu(
+        c.stream, c.cache,
+        to_addr_ref(gate_up), to_addr_ref(out),
+        rows, inter_dim, dt);
+
+    const size_t eb = gaudirt::dtype_size(dt);
+    const size_t out_bytes = checked_mul_sz(checked_mul_sz(rows, inter_dim, "swiglu"), eb, "swiglu");
+    const size_t in_bytes = checked_mul_sz(out_bytes, 2u, "swiglu");
+    c.track_op_operands({{gate_up, in_bytes}}, {{out, out_bytes}});
+    return FIG_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t fig_gated_mul_add(fig_context_t* ctx,
+                          fig_addr_t x,
+                          fig_addr_t gate,
+                          fig_addr_t residual,
+                          fig_addr_t out,
+                          uint32_t rows,
+                          uint32_t cols,
+                          uint32_t sigmoid_gate,
+                          uint32_t gate_is_row_scalar,
+                          uint32_t dtype,
+                          uint32_t gate_dtype) {
+  clear_last_error();
+  if (!ctx || !ctx->impl) {
+    set_last_error("fig_gated_mul_add: ctx is null");
+    return FIG_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    check_eager_refs(c, {x, gate, residual, out}, "fig_gated_mul_add");
+    if (sigmoid_gate > 1u || gate_is_row_scalar > 1u) {
+      throw std::invalid_argument(
+          "fig_gated_mul_add: sigmoid_gate and gate_is_row_scalar must be 0 or 1");
+    }
+    const auto dt = parse_fig_dtype(dtype, "fig_gated_mul_add");
+    const auto gdt = parse_fig_dtype(gate_dtype, "fig_gated_mul_add");
+    gaudirt::ops::gated_mul_add(
+        c.stream, c.cache,
+        to_addr_ref(x), to_addr_ref(gate), to_addr_ref(residual), to_addr_ref(out),
+        rows, cols,
+        sigmoid_gate == 1u, gate_is_row_scalar == 1u, dt, gdt);
+
+    const size_t x_bytes = checked_mul_sz(
+        checked_mul_sz(rows, cols, "gated_mul_add"), gaudirt::dtype_size(dt), "gated_mul_add");
+    const size_t gate_elems = (gate_is_row_scalar == 1u)
+                                  ? static_cast<size_t>(rows)
+                                  : checked_mul_sz(rows, cols, "gated_mul_add");
+    const size_t g_bytes = checked_mul_sz(gate_elems, gaudirt::dtype_size(gdt), "gated_mul_add");
+    const size_t res_bytes = (residual.patch_id != 0u || residual.addr != 0ull) ? x_bytes : 0u;
+    c.track_op_operands({{x, x_bytes}, {gate, g_bytes}, {residual, res_bytes}}, {{out, x_bytes}});
+    return FIG_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
+int32_t fig_moe_block(fig_context_t* ctx,
+                      const fig_moe_config_t* cfg,
+                      fig_addr_t x_bf16,
+                      fig_addr_t w_router_bf16,
+                      fig_addr_t correction_bias,
+                      fig_addr_t w13,
+                      fig_addr_t w13_scale,
+                      fig_addr_t w2,
+                      fig_addr_t w2_scale,
+                      fig_addr_t residual,
+                      fig_addr_t out,
+                      fig_addr_t hbm_workspace) {
+  clear_last_error();
+  if (!ctx || !ctx->impl || !cfg) {
+    set_last_error("fig_moe_block: null argument");
+    return FIG_ERR_INVALID_ARG;
+  }
+  try {
+    auto& c = *ctx->impl;
+    check_eager_refs(c,
+                     {x_bf16, w_router_bf16, correction_bias, w13, w13_scale,
+                      w2, w2_scale, residual, out, hbm_workspace},
+                     "fig_moe_block");
+    const auto mcfg = parse_moe_config(*cfg, "fig_moe_block");
+    const auto plan = gaudirt::ops::MoePlan::plan(mcfg, c.sram.remaining());
+    gaudirt::ops::moe_block(
+        c.stream, c.cache, c.sram, plan,
+        to_addr_ref(x_bf16),
+        to_addr_ref(w_router_bf16), to_addr_ref(correction_bias),
+        to_addr_ref(w13), to_addr_ref(w13_scale),
+        to_addr_ref(w2), to_addr_ref(w2_scale),
+        to_addr_ref(residual), to_addr_ref(out),
+        to_addr_ref(hbm_workspace));
+
+    const size_t T = plan.cfg.num_tokens;
+    const size_t H = plan.cfg.hidden_dim;
+    const size_t I = plan.cfg.inter_dim;
+    const size_t E = plan.cfg.num_experts;
+    const size_t El = plan.local_experts;
+    const size_t out_eb = gaudirt::dtype_size(plan.cfg.out_dtype);
+
+    const size_t x_bytes = checked_mul_sz(checked_mul_sz(T, H, "moe_block"), 2u, "moe_block");
+    const size_t wr_bytes = checked_mul_sz(checked_mul_sz(E, H, "moe_block"), 2u, "moe_block");
+    const size_t cb_bytes =
+        (correction_bias.patch_id != 0u || correction_bias.addr != 0ull)
+            ? checked_mul_sz(E, 4u, "moe_block")
+            : 0u;
+    const size_t out_bytes = checked_mul_sz(checked_mul_sz(T, H, "moe_block"), out_eb, "moe_block");
+    const size_t res_bytes =
+        (residual.patch_id != 0u || residual.addr != 0ull) ? out_bytes : 0u;
+
+    size_t w13_bytes = 0u, w13s_bytes = 0u, w2_bytes = 0u, w2s_bytes = 0u;
+    if (plan.cfg.quant_mode == gaudirt::ops::MoeQuantMode::BF16) {
+      w13_bytes = checked_mul_sz(checked_mul_sz(checked_mul_sz(2u * I, H, "moe_block"), El, "moe_block"), 2u, "moe_block");
+      w2_bytes = checked_mul_sz(checked_mul_sz(checked_mul_sz(H, I, "moe_block"), El, "moe_block"), 2u, "moe_block");
+    } else if (plan.cfg.quant_mode == gaudirt::ops::MoeQuantMode::BlockFP8_128) {
+      w13_bytes = checked_mul_sz(checked_mul_sz(2u * I, H, "moe_block"), El, "moe_block");
+      w2_bytes = checked_mul_sz(checked_mul_sz(H, I, "moe_block"), El, "moe_block");
+      const size_t n13_blk = (2u * I + 127u) / 128u;
+      const size_t h_blk = (H + 127u) / 128u;
+      const size_t i_blk = (I + 127u) / 128u;
+      w13s_bytes = checked_mul_sz(checked_mul_sz(checked_mul_sz(n13_blk, h_blk, "moe_block"), El, "moe_block"), 4u, "moe_block");
+      w2s_bytes = checked_mul_sz(checked_mul_sz(checked_mul_sz(h_blk, i_blk, "moe_block"), El, "moe_block"), 4u, "moe_block");
+    } else {
+      // OCP MXFP4: w13 {I, H, El} u8, w13_scale {2*I, H/32, El} u8, w2 {H/2, I, El} u8, w2_scale {H, I/32, El} u8
+      w13_bytes = checked_mul_sz(checked_mul_sz(I, H, "moe_block"), El, "moe_block");
+      w13s_bytes = checked_mul_sz(checked_mul_sz(2u * I, H / 32u, "moe_block"), El, "moe_block");
+      w2_bytes = checked_mul_sz(checked_mul_sz(H / 2u, I, "moe_block"), El, "moe_block");
+      w2s_bytes = checked_mul_sz(checked_mul_sz(H, I / 32u, "moe_block"), El, "moe_block");
+    }
+
+    const size_t ws_bytes = plan.fits_in_sram ? 0u : plan.workspace_bytes;
+    c.track_op_operands(
+        {{x_bf16, x_bytes}, {w_router_bf16, wr_bytes}, {correction_bias, cb_bytes},
+         {w13, w13_bytes}, {w13_scale, w13s_bytes},
+         {w2, w2_bytes}, {w2_scale, w2s_bytes},
+         {residual, res_bytes}},
+        {{out, out_bytes}, {hbm_workspace, ws_bytes}},
+        plan.sram_workspace_bytes);
+    return FIG_OK;
+  } catch (const std::exception& e) {
+    return translate_exception(e);
+  }
+}
+
 }  // extern "C"

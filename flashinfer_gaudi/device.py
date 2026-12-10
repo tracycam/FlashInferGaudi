@@ -12,6 +12,7 @@ from typing import Any, Iterable, Optional, Sequence, Tuple
 
 from ._capi import (
     FIG_DTYPE_BF16,
+    FIG_DTYPE_FP8_143,
     FIG_DTYPE_FP32,
     FIG_DTYPE_INT32,
     FIG_DTYPE_UINT8,
@@ -26,6 +27,7 @@ _DTYPE_ITEMSIZE = {
     "int32": 4,
     "float32": 4,
     "uint8": 1,
+    "fp8_143": 1,
 }
 
 _DTYPE_ENUM = {
@@ -33,6 +35,7 @@ _DTYPE_ENUM = {
     "float32": FIG_DTYPE_FP32,
     "int32": FIG_DTYPE_INT32,
     "uint8": FIG_DTYPE_UINT8,
+    "fp8_143": FIG_DTYPE_FP8_143,
 }
 
 _DTYPE_ALIASES = {
@@ -48,6 +51,10 @@ _DTYPE_ALIASES = {
     "uint8": "uint8",
     "u8": "uint8",
     "torch.uint8": "uint8",
+    "fp8_143": "fp8_143",
+    "fp8": "fp8_143",
+    "float8_e4m3fn": "fp8_143",
+    "torch.float8_e4m3fn": "fp8_143",
 }
 
 _ALLOWED_GAUDI_DEVICE_TYPES = frozenset({"hpu", "gaudi", "gaudirt", "privateuseone"})

@@ -75,6 +75,7 @@ else()
     "${GAUDIRT_SOURCE_DIR}/src/mme_desc.cpp"
     "${GAUDIRT_SOURCE_DIR}/src/ops/attention_plan.cpp"
     "${GAUDIRT_SOURCE_DIR}/src/ops/linear_attn_plan.cpp"
+    "${GAUDIRT_SOURCE_DIR}/src/ops/moe_plan.cpp"
   )
   target_include_directories(flashinfer_gaudi PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/csrc"

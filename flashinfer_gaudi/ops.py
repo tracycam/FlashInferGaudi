@@ -10,11 +10,25 @@ from typing import Any, Iterable, Optional, Tuple
 from ._capi import (
     FIG_DELTA_DECAY_PER_KEY,
     FIG_DELTA_DECAY_SCALAR,
+    FIG_MOE_ACT_GELU_TANH,
+    FIG_MOE_ACT_SILU,
+    FIG_MOE_ACT_SILU_OAI,
+    FIG_MOE_EXEC_AUTO,
+    FIG_MOE_EXEC_HYBRID_MME,
+    FIG_MOE_EXEC_VPU_STREAMING,
+    FIG_MOE_QUANT_BF16,
+    FIG_MOE_QUANT_BLOCK_FP8_128,
+    FIG_MOE_QUANT_MXFP4,
+    FIG_MOE_SCORING_SIGMOID,
+    FIG_MOE_SCORING_SOFTMAX,
+    FIG_MOE_SCORING_SQRT_SOFTPLUS,
     FigAddr,
     FigCausalConv1dConfig,
     FigDeltaRuleConfig,
     FigDeltaWyPlanInfo,
     FigGemmParams,
+    FigMoeConfig,
+    FigMoePlanInfo,
     check_status,
     get_lib,
 )
@@ -979,4 +993,609 @@ def residual_add(
         )
     )
     eff_ctx._pin_op_owners((a_own, b_own, o_own))
+    return out
+
+
+def fused_add_rms_norm(
+    x: Any,
+    residual: Any,
+    gamma: Any,
+    residual_out: Any,
+    norm_out: Any,
+    *,
+    rows: Optional[int] = None,
+    cols: Optional[int] = None,
+    eps: float = 1e-6,
+    weight_offset: float = 0.0,
+    ctx: Optional[GaudiContext] = None,
+) -> Tuple[Any, Any]:
+    """BF16 Fused Residual-Add + RMSNorm (supports in-place residual_out == residual; Eager & Capture)."""
+    op = "fused_add_rms_norm"
+    eff_ctx = _infer_ctx(ctx, (x, residual, gamma, residual_out, norm_out), op)
+    x_addr, x_shp, x_dt, x_nb, x_own = _resolve_operand(x, "x", eff_ctx)
+    r_addr, r_shp, r_dt, r_nb, r_own = _resolve_operand(residual, "residual", eff_ctx)
+    gm_addr, gm_shp, gm_dt, gm_nb, gm_own = _resolve_operand(gamma, "gamma", eff_ctx)
+    ro_addr, ro_shp, ro_dt, ro_nb, ro_own = _resolve_operand(residual_out, "residual_out", eff_ctx)
+    no_addr, no_shp, no_dt, no_nb, no_own = _resolve_operand(norm_out, "norm_out", eff_ctx)
+
+    eff_cols = cols if cols is not None else (
+        gm_shp[-1] if gm_shp else (x_shp[-1] if x_shp else None)
+    )
+    if rows is not None:
+        eff_rows = rows
+    elif x_shp is not None and eff_cols is not None:
+        total = _shape_numel(x_shp)
+        if total % eff_cols != 0:
+            raise ValueError(f"{op}: x shape {x_shp} not divisible by cols={eff_cols}")
+        eff_rows = total // eff_cols
+    else:
+        eff_rows = None
+    if eff_rows is None or eff_cols is None:
+        raise ValueError(f"{op}: specify rows/cols for unshaped PatchParams")
+
+    exp_numel = eff_rows * eff_cols
+    _check_tensor_meta(op, "x", x_shp, x_dt, x_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
+    _check_tensor_meta(op, "residual", r_shp, r_dt, r_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
+    _check_tensor_meta(op, "gamma", gm_shp, gm_dt, gm_nb, expected_dtype="bfloat16", expected_numel=eff_cols)
+    _check_tensor_meta(op, "residual_out", ro_shp, ro_dt, ro_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
+    _check_tensor_meta(op, "norm_out", no_shp, no_dt, no_nb, expected_dtype="bfloat16", expected_numel=exp_numel)
+
+    check_status(
+        get_lib().fig_fused_add_rms_norm(
+            eff_ctx.handle,
+            x_addr,
+            r_addr,
+            gm_addr,
+            ro_addr,
+            no_addr,
+            ctypes.c_uint32(eff_rows),
+            ctypes.c_uint32(eff_cols),
+            ctypes.c_float(eps),
+            ctypes.c_float(weight_offset),
+        )
+    )
+    eff_ctx._pin_op_owners((x_own, r_own, gm_own, ro_own, no_own))
+    return residual_out, norm_out
+
+
+def rotary_pos(
+    query: Any,
+    key: Any,
+    positions: Any,
+    cos_sin_cache: Any,
+    query_out: Any = None,
+    key_out: Any = None,
+    *,
+    num_tokens: Optional[int] = None,
+    num_q_heads: Optional[int] = None,
+    num_kv_heads: Optional[int] = None,
+    head_dim: Optional[int] = None,
+    rotary_dim: Optional[int] = None,
+    max_pos: Optional[int] = None,
+    is_neox: bool = True,
+    ctx: Optional[GaudiContext] = None,
+) -> Tuple[Any, Any]:
+    """Fused Q+K Rotary Position Embedding (true in-place when query_out is None/query; Eager & Capture)."""
+    op = "rotary_pos"
+    q_out = query if query_out is None else query_out
+    k_out = key if key_out is None else key_out
+    eff_ctx = _infer_ctx(ctx, (query, key, positions, cos_sin_cache, q_out, k_out), op)
+    q_addr, q_shp, q_dt, q_nb, q_own = _resolve_operand(query, "query", eff_ctx)
+    k_addr, k_shp, k_dt, k_nb, k_own = _resolve_operand(key, "key", eff_ctx)
+    p_addr, p_shp, p_dt, p_nb, p_own = _resolve_operand(positions, "positions", eff_ctx)
+    cs_addr, cs_shp, cs_dt, cs_nb, cs_own = _resolve_operand(cos_sin_cache, "cos_sin_cache", eff_ctx)
+    qo_addr, qo_shp, qo_dt, qo_nb, qo_own = _resolve_operand(q_out, "query_out", eff_ctx)
+    ko_addr, ko_shp, ko_dt, ko_nb, ko_own = _resolve_operand(k_out, "key_out", eff_ctx)
+
+    eff_t = num_tokens if num_tokens is not None else (
+        p_shp[0] if p_shp and len(p_shp) == 1 else (q_shp[0] if q_shp and len(q_shp) >= 2 else None)
+    )
+    eff_d = head_dim if head_dim is not None else (
+        q_shp[2] if q_shp and len(q_shp) == 3 else (k_shp[2] if k_shp and len(k_shp) == 3 else None)
+    )
+    eff_hq = num_q_heads
+    if eff_hq is None and q_shp is not None:
+        if len(q_shp) == 3:
+            eff_hq = q_shp[1]
+        elif len(q_shp) == 2 and eff_d is not None and q_shp[1] % eff_d == 0:
+            eff_hq = q_shp[1] // eff_d
+    eff_hkv = num_kv_heads
+    if eff_hkv is None and k_shp is not None:
+        if len(k_shp) == 3:
+            eff_hkv = k_shp[1]
+        elif len(k_shp) == 2 and eff_d is not None and k_shp[1] % eff_d == 0:
+            eff_hkv = k_shp[1] // eff_d
+    eff_max_pos = max_pos if max_pos is not None else (cs_shp[0] if cs_shp and len(cs_shp) == 2 else None)
+    eff_rd = rotary_dim if rotary_dim is not None else (cs_shp[1] if cs_shp and len(cs_shp) == 2 else eff_d)
+
+    if None in (eff_t, eff_hq, eff_hkv, eff_d, eff_rd, eff_max_pos):
+        raise ValueError(f"{op}: missing shape metadata; pass explicit dimensions for 2D/unshaped operands")
+
+    q_numel = eff_t * eff_hq * eff_d
+    k_numel = eff_t * eff_hkv * eff_d
+    _check_tensor_meta(op, "query", q_shp, q_dt, q_nb, expected_dtype="bfloat16", expected_numel=q_numel)
+    _check_tensor_meta(op, "key", k_shp, k_dt, k_nb, expected_dtype="bfloat16", expected_numel=k_numel)
+    _check_tensor_meta(op, "positions", p_shp, p_dt, p_nb, expected_dtype="int32", expected_numel=eff_t)
+    _check_tensor_meta(op, "cos_sin_cache", cs_shp, cs_dt, cs_nb, expected_shape=(eff_max_pos, eff_rd), expected_dtype="bfloat16")
+    _check_tensor_meta(op, "query_out", qo_shp, qo_dt, qo_nb, expected_dtype="bfloat16", expected_numel=q_numel)
+    _check_tensor_meta(op, "key_out", ko_shp, ko_dt, ko_nb, expected_dtype="bfloat16", expected_numel=k_numel)
+
+    check_status(
+        get_lib().fig_rotary_pos(
+            eff_ctx.handle,
+            q_addr,
+            k_addr,
+            p_addr,
+            cs_addr,
+            qo_addr,
+            ko_addr,
+            ctypes.c_uint32(eff_t),
+            ctypes.c_uint32(eff_hq),
+            ctypes.c_uint32(eff_hkv),
+            ctypes.c_uint32(eff_d),
+            ctypes.c_uint32(eff_rd),
+            ctypes.c_uint32(eff_max_pos),
+            ctypes.c_uint32(1 if is_neox else 0),
+        )
+    )
+    eff_ctx._pin_op_owners((q_own, k_own, p_own, cs_own, qo_own, ko_own))
+    return q_out, k_out
+
+
+def swiglu(
+    gate_up: Any,
+    out: Any,
+    *,
+    rows: Optional[int] = None,
+    inter_dim: Optional[int] = None,
+    dtype: Any = None,
+    ctx: Optional[GaudiContext] = None,
+) -> Any:
+    """SwiGLU activation silu(gate) * up from packed [rows, 2 * inter_dim] (Eager & Capture)."""
+    op = "swiglu"
+    eff_ctx = _infer_ctx(ctx, (gate_up, out), op)
+    gu_addr, gu_shp, gu_dt, gu_nb, gu_own = _resolve_operand(gate_up, "gate_up", eff_ctx)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
+
+    eff_dt = normalize_dtype(dtype) if dtype is not None else (gu_dt or o_dt)
+    eff_inter = inter_dim if inter_dim is not None else (
+        o_shp[-1] if o_shp else (gu_shp[-1] // 2 if gu_shp and gu_shp[-1] % 2 == 0 else None)
+    )
+    if rows is not None:
+        eff_rows = rows
+    elif o_shp is not None and eff_inter is not None:
+        total = _shape_numel(o_shp)
+        if total % eff_inter != 0:
+            raise ValueError(f"{op}: out shape {o_shp} not divisible by inter_dim={eff_inter}")
+        eff_rows = total // eff_inter
+    elif gu_shp is not None and eff_inter is not None:
+        total = _shape_numel(gu_shp)
+        if total % (2 * eff_inter) != 0:
+            raise ValueError(f"{op}: gate_up shape {gu_shp} not divisible by 2*inter_dim={2 * eff_inter}")
+        eff_rows = total // (2 * eff_inter)
+    else:
+        eff_rows = None
+    if None in (eff_rows, eff_inter, eff_dt):
+        raise ValueError(f"{op}: specify rows, inter_dim, dtype for unshaped PatchParams")
+
+    _check_tensor_meta(op, "gate_up", gu_shp, gu_dt, gu_nb, expected_dtype=eff_dt, expected_numel=eff_rows * 2 * eff_inter)
+    _check_tensor_meta(op, "out", o_shp, o_dt, o_nb, expected_dtype=eff_dt, expected_numel=eff_rows * eff_inter)
+
+    check_status(
+        get_lib().fig_swiglu(
+            eff_ctx.handle,
+            gu_addr,
+            o_addr,
+            ctypes.c_uint32(eff_rows),
+            ctypes.c_uint32(eff_inter),
+            ctypes.c_uint32(dtype_to_fig_enum(eff_dt)),
+        )
+    )
+    eff_ctx._pin_op_owners((gu_own, o_own))
+    return out
+
+
+def gated_mul_add(
+    x: Any,
+    gate: Any,
+    out: Any,
+    *,
+    residual: Any = None,
+    rows: Optional[int] = None,
+    cols: Optional[int] = None,
+    sigmoid_gate: bool = True,
+    gate_is_row_scalar: Optional[bool] = None,
+    dtype: Any = None,
+    gate_dtype: Any = None,
+    ctx: Optional[GaudiContext] = None,
+) -> Any:
+    """Fused gated-multiply + optional residual add: out = x * act(gate) [+ residual] (Eager & Capture)."""
+    op = "gated_mul_add"
+    eff_ctx = _infer_ctx(ctx, (x, gate, residual, out), op)
+    x_addr, x_shp, x_dt, x_nb, x_own = _resolve_operand(x, "x", eff_ctx)
+    g_addr, g_shp, g_dt, g_nb, g_own = _resolve_operand(gate, "gate", eff_ctx)
+    r_addr, r_shp, r_dt, r_nb, r_own = _resolve_operand(residual, "residual", eff_ctx, allow_none=True)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
+
+    eff_dt = normalize_dtype(dtype) if dtype is not None else (x_dt or o_dt or r_dt)
+    eff_gdt = normalize_dtype(gate_dtype) if gate_dtype is not None else (g_dt or eff_dt)
+    eff_cols = cols if cols is not None else (x_shp[-1] if x_shp else (o_shp[-1] if o_shp else None))
+    if rows is not None:
+        eff_rows = rows
+    elif x_shp is not None and eff_cols is not None:
+        total = _shape_numel(x_shp)
+        if total % eff_cols != 0:
+            raise ValueError(f"{op}: x shape {x_shp} not divisible by cols={eff_cols}")
+        eff_rows = total // eff_cols
+    else:
+        eff_rows = None
+    if None in (eff_rows, eff_cols, eff_dt, eff_gdt):
+        raise ValueError(f"{op}: specify rows, cols, dtype, gate_dtype for unshaped PatchParams")
+
+    if gate_is_row_scalar is None:
+        eff_row_scalar = bool(
+            g_shp is not None and _shape_numel(g_shp) == eff_rows and eff_cols != 1
+        )
+    else:
+        eff_row_scalar = bool(gate_is_row_scalar)
+
+    exp_numel = eff_rows * eff_cols
+    exp_gate_numel = eff_rows if eff_row_scalar else exp_numel
+    _check_tensor_meta(op, "x", x_shp, x_dt, x_nb, expected_dtype=eff_dt, expected_numel=exp_numel)
+    _check_tensor_meta(op, "gate", g_shp, g_dt, g_nb, expected_dtype=eff_gdt, expected_numel=exp_gate_numel)
+    if residual is not None:
+        _check_tensor_meta(op, "residual", r_shp, r_dt, r_nb, expected_dtype=eff_dt, expected_numel=exp_numel)
+    _check_tensor_meta(op, "out", o_shp, o_dt, o_nb, expected_dtype=eff_dt, expected_numel=exp_numel)
+
+    check_status(
+        get_lib().fig_gated_mul_add(
+            eff_ctx.handle,
+            x_addr,
+            g_addr,
+            r_addr,
+            o_addr,
+            ctypes.c_uint32(eff_rows),
+            ctypes.c_uint32(eff_cols),
+            ctypes.c_uint32(1 if sigmoid_gate else 0),
+            ctypes.c_uint32(1 if eff_row_scalar else 0),
+            ctypes.c_uint32(dtype_to_fig_enum(eff_dt)),
+            ctypes.c_uint32(dtype_to_fig_enum(eff_gdt)),
+        )
+    )
+    eff_ctx._pin_op_owners((x_own, g_own, r_own, o_own))
+    return out
+
+
+_MOE_QUANT_MAP = {
+    "bf16": FIG_MOE_QUANT_BF16,
+    "bfloat16": FIG_MOE_QUANT_BF16,
+    "block_fp8": FIG_MOE_QUANT_BLOCK_FP8_128,
+    "block_fp8_128": FIG_MOE_QUANT_BLOCK_FP8_128,
+    "blockfp8": FIG_MOE_QUANT_BLOCK_FP8_128,
+    "fp8": FIG_MOE_QUANT_BLOCK_FP8_128,
+    "mxfp4": FIG_MOE_QUANT_MXFP4,
+}
+
+_MOE_SCORING_MAP = {
+    "softmax": FIG_MOE_SCORING_SOFTMAX,
+    "sigmoid": FIG_MOE_SCORING_SIGMOID,
+    "sqrt_softplus": FIG_MOE_SCORING_SQRT_SOFTPLUS,
+    "sqrtsoftplus": FIG_MOE_SCORING_SQRT_SOFTPLUS,
+}
+
+_MOE_ACT_MAP = {
+    "silu": FIG_MOE_ACT_SILU,
+    "silu_oai": FIG_MOE_ACT_SILU_OAI,
+    "gelu_tanh": FIG_MOE_ACT_GELU_TANH,
+}
+
+_MOE_EXEC_MAP = {
+    "auto": FIG_MOE_EXEC_AUTO,
+    "vpu": FIG_MOE_EXEC_VPU_STREAMING,
+    "vpu_streaming": FIG_MOE_EXEC_VPU_STREAMING,
+    "hybrid_mme": FIG_MOE_EXEC_HYBRID_MME,
+    "mme": FIG_MOE_EXEC_HYBRID_MME,
+}
+
+
+def _parse_enum_str(mapping: dict[str, int], value: str, name: str) -> int:
+    key = value.strip().lower()
+    if key in mapping:
+        return mapping[key]
+    raise ValueError(f"Unsupported {name}={value!r} (expected one of {sorted(set(mapping.keys()))})")
+
+
+@dataclass(frozen=True)
+class MoePlanInfo:
+    resolved_mode: str
+    local_experts: int
+    max_pairs: int
+    max_groups: int
+    i_pad: int
+    h_pad: int
+    mme_cap: int
+    mme_num_tiles: int
+    mme_zero_overflow: bool
+    mme_chunk_experts: int
+    workspace_bytes: int
+    sram_workspace_bytes: int
+    fits_in_sram: bool
+    uses_split_sram: bool
+
+    @classmethod
+    def _from_c(cls, s: FigMoePlanInfo) -> "MoePlanInfo":
+        return cls(
+            resolved_mode="hybrid_mme" if int(s.resolved_mode) == FIG_MOE_EXEC_HYBRID_MME else "vpu_streaming",
+            local_experts=int(s.local_experts),
+            max_pairs=int(s.max_pairs),
+            max_groups=int(s.max_groups),
+            i_pad=int(s.i_pad),
+            h_pad=int(s.h_pad),
+            mme_cap=int(s.mme_cap),
+            mme_num_tiles=int(s.mme_num_tiles),
+            mme_zero_overflow=bool(s.mme_zero_overflow == 1),
+            mme_chunk_experts=int(s.mme_chunk_experts),
+            workspace_bytes=int(s.workspace_bytes),
+            sram_workspace_bytes=int(s.sram_workspace_bytes),
+            fits_in_sram=bool(s.fits_in_sram == 1),
+            uses_split_sram=bool(s.uses_split_sram == 1),
+        )
+
+
+def _build_moe_config(
+    *,
+    num_tokens: int,
+    hidden_dim: int,
+    inter_dim: int,
+    num_experts: int,
+    top_k: int,
+    local_begin: int = 0,
+    local_experts: int = 0,
+    quant_mode: str = "bf16",
+    scoring_mode: str = "softmax",
+    act_mode: str = "silu",
+    exec_mode: str = "auto",
+    mme_capacity: int = 0,
+    renormalize: bool = True,
+    routed_scale: float = 1.0,
+    clamp_limit: float = 0.0,
+    out_dtype: Any = "bfloat16",
+) -> FigMoeConfig:
+    cfg = FigMoeConfig()
+    cfg.num_tokens = int(num_tokens)
+    cfg.hidden_dim = int(hidden_dim)
+    cfg.inter_dim = int(inter_dim)
+    cfg.num_experts = int(num_experts)
+    cfg.top_k = int(top_k)
+    cfg.local_begin = int(local_begin)
+    cfg.local_experts = int(local_experts)
+    cfg.quant_mode = _parse_enum_str(_MOE_QUANT_MAP, quant_mode, "quant_mode")
+    cfg.scoring_mode = _parse_enum_str(_MOE_SCORING_MAP, scoring_mode, "scoring_mode")
+    cfg.act_mode = _parse_enum_str(_MOE_ACT_MAP, act_mode, "act_mode")
+    cfg.exec_mode = _parse_enum_str(_MOE_EXEC_MAP, exec_mode, "exec_mode")
+    cfg.mme_capacity = int(mme_capacity)
+    cfg.renormalize = 1 if renormalize else 0
+    cfg.routed_scale = float(routed_scale)
+    cfg.clamp_limit = float(clamp_limit)
+    cfg.out_dtype = dtype_to_fig_enum(out_dtype)
+    return cfg
+
+
+def moe_plan(
+    num_tokens: int,
+    hidden_dim: int,
+    inter_dim: int,
+    num_experts: int,
+    top_k: int,
+    *,
+    local_begin: int = 0,
+    local_experts: int = 0,
+    quant_mode: str = "bf16",
+    scoring_mode: str = "softmax",
+    act_mode: str = "silu",
+    exec_mode: str = "auto",
+    mme_capacity: int = 0,
+    renormalize: bool = True,
+    routed_scale: float = 1.0,
+    clamp_limit: float = 0.0,
+    out_dtype: Any = "bfloat16",
+    sram_capacity_bytes: int = 0,
+) -> MoePlanInfo:
+    """Pure-host query of GaudiRT MoE execution plan (engine selection, SRAM/HBM workspace sizes)."""
+    cfg = _build_moe_config(
+        num_tokens=num_tokens,
+        hidden_dim=hidden_dim,
+        inter_dim=inter_dim,
+        num_experts=num_experts,
+        top_k=top_k,
+        local_begin=local_begin,
+        local_experts=local_experts,
+        quant_mode=quant_mode,
+        scoring_mode=scoring_mode,
+        act_mode=act_mode,
+        exec_mode=exec_mode,
+        mme_capacity=mme_capacity,
+        renormalize=renormalize,
+        routed_scale=routed_scale,
+        clamp_limit=clamp_limit,
+        out_dtype=out_dtype,
+    )
+    info = FigMoePlanInfo()
+    check_status(
+        get_lib().fig_moe_plan_query(
+            ctypes.byref(cfg),
+            ctypes.c_uint64(sram_capacity_bytes),
+            ctypes.byref(info),
+        )
+    )
+    return MoePlanInfo._from_c(info)
+
+
+def moe_block(
+    x: Any,
+    w_router: Any,
+    w13: Any,
+    w2: Any,
+    out: Any,
+    *,
+    top_k: int,
+    correction_bias: Any = None,
+    w13_scale: Any = None,
+    w2_scale: Any = None,
+    residual: Any = None,
+    hbm_workspace: Any = None,
+    num_tokens: Optional[int] = None,
+    hidden_dim: Optional[int] = None,
+    inter_dim: Optional[int] = None,
+    num_experts: Optional[int] = None,
+    local_begin: int = 0,
+    local_experts: Optional[int] = None,
+    quant_mode: str = "bf16",
+    scoring_mode: str = "softmax",
+    act_mode: str = "silu",
+    exec_mode: str = "auto",
+    mme_capacity: int = 0,
+    renormalize: bool = True,
+    routed_scale: float = 1.0,
+    clamp_limit: float = 0.0,
+    out_dtype: Any = None,
+    ctx: Optional[GaudiContext] = None,
+) -> Any:
+    """Full End-to-End MoE Block (Router + Top-K + Routed Experts + Optional Fused Residual; Eager & Capture).
+
+    Canonical weight layouts (Gaudi2 FCD-first; stored as [E_local, K, N_fcd] in row-major view):
+      - bf16         : w13 [E_local, H, 2*I] bf16, w2 [E_local, I, H] bf16
+      - block_fp8_128: w13 [E_local, H, 2*I] fp8_143/u8, w13_scale [E_local, ceil(H/128), ceil(2*I/128)] f32,
+                       w2  [E_local, I, H]   fp8_143/u8, w2_scale  [E_local, ceil(I/128), ceil(H/128)]   f32
+      - mxfp4        : w13 [E_local, H, I]   u8 (packed 2xE2M1), w13_scale [E_local, H/32, 2*I] u8 (OCP E8M0),
+                       w2  [E_local, I, H/2] u8 (packed 2xE2M1), w2_scale  [E_local, I/32, H]   u8 (OCP E8M0)
+    """
+    op = "moe_block"
+    eff_ctx = _infer_ctx(
+        ctx,
+        (x, w_router, correction_bias, w13, w13_scale, w2, w2_scale, residual, out, hbm_workspace),
+        op,
+    )
+    x_addr, x_shp, x_dt, x_nb, x_own = _resolve_operand(x, "x", eff_ctx)
+    wr_addr, wr_shp, wr_dt, wr_nb, wr_own = _resolve_operand(w_router, "w_router", eff_ctx)
+    cb_addr, cb_shp, cb_dt, cb_nb, cb_own = _resolve_operand(correction_bias, "correction_bias", eff_ctx, allow_none=True)
+    w13_addr, w13_shp, w13_dt, w13_nb, w13_own = _resolve_operand(w13, "w13", eff_ctx)
+    w13s_addr, w13s_shp, w13s_dt, w13s_nb, w13s_own = _resolve_operand(w13_scale, "w13_scale", eff_ctx, allow_none=True)
+    w2_addr, w2_shp, w2_dt, w2_nb, w2_own = _resolve_operand(w2, "w2", eff_ctx)
+    w2s_addr, w2s_shp, w2s_dt, w2s_nb, w2s_own = _resolve_operand(w2_scale, "w2_scale", eff_ctx, allow_none=True)
+    res_addr, res_shp, res_dt, res_nb, res_own = _resolve_operand(residual, "residual", eff_ctx, allow_none=True)
+    o_addr, o_shp, o_dt, o_nb, o_own = _resolve_operand(out, "out", eff_ctx)
+    ws_addr, ws_shp, ws_dt, ws_nb, ws_own = _resolve_operand(hbm_workspace, "hbm_workspace", eff_ctx, allow_none=True)
+
+    q_enum = _parse_enum_str(_MOE_QUANT_MAP, quant_mode, "quant_mode")
+    eff_t = num_tokens if num_tokens is not None else (x_shp[0] if x_shp and len(x_shp) == 2 else None)
+    eff_h = hidden_dim if hidden_dim is not None else (
+        x_shp[1] if x_shp and len(x_shp) == 2 else (wr_shp[1] if wr_shp and len(wr_shp) == 2 else None)
+    )
+    eff_e = num_experts if num_experts is not None else (wr_shp[0] if wr_shp and len(wr_shp) == 2 else None)
+    eff_el = local_experts if local_experts is not None else (
+        w13_shp[0] if w13_shp and len(w13_shp) == 3 else (w2_shp[0] if w2_shp and len(w2_shp) == 3 else 0)
+    )
+    if inter_dim is not None:
+        eff_i = inter_dim
+    elif w2_shp is not None and len(w2_shp) == 3:
+        eff_i = w2_shp[1]
+    elif w13_shp is not None and len(w13_shp) == 3:
+        eff_i = w13_shp[2] if q_enum == FIG_MOE_QUANT_MXFP4 else (w13_shp[2] // 2 if w13_shp[2] % 2 == 0 else None)
+    else:
+        eff_i = None
+    eff_odt = normalize_dtype(out_dtype) if out_dtype is not None else (o_dt or "bfloat16")
+
+    if None in (eff_t, eff_h, eff_i, eff_e):
+        raise ValueError(f"{op}: missing shape metadata; pass explicit dimensions for unshaped PatchParams")
+    if eff_odt not in ("bfloat16", "float32"):
+        raise ValueError(f"{op}: out_dtype must be bfloat16 or float32, got {eff_odt}")
+
+    eff_el_resolved = eff_e if eff_el == 0 else eff_el
+    out_eb = dtype_itemsize(eff_odt)
+    _check_tensor_meta(op, "x", x_shp, x_dt, x_nb, expected_shape=(eff_t, eff_h), expected_dtype="bfloat16")
+    _check_tensor_meta(op, "w_router", wr_shp, wr_dt, wr_nb, expected_shape=(eff_e, eff_h), expected_dtype="bfloat16")
+    if correction_bias is not None:
+        _check_tensor_meta(op, "correction_bias", cb_shp, cb_dt, cb_nb, expected_shape=(eff_e,), expected_dtype="float32")
+    _check_tensor_meta(op, "out", o_shp, o_dt, o_nb, expected_shape=(eff_t, eff_h), expected_dtype=eff_odt, min_bytes=eff_t * eff_h * out_eb)
+    if residual is not None:
+        _check_tensor_meta(op, "residual", res_shp, res_dt, res_nb, expected_shape=(eff_t, eff_h), expected_dtype=eff_odt, min_bytes=eff_t * eff_h * out_eb)
+
+    if q_enum == FIG_MOE_QUANT_BF16:
+        _check_tensor_meta(op, "w13", w13_shp, w13_dt, w13_nb, expected_dtype="bfloat16", expected_numel=eff_el_resolved * eff_h * 2 * eff_i)
+        _check_tensor_meta(op, "w2", w2_shp, w2_dt, w2_nb, expected_dtype="bfloat16", expected_numel=eff_el_resolved * eff_i * eff_h)
+    elif q_enum == FIG_MOE_QUANT_BLOCK_FP8_128:
+        if w13_dt is not None and w13_dt not in ("fp8_143", "uint8"):
+            raise ValueError(f"{op}: w13 must have dtype fp8_143 or uint8 for block_fp8_128, got {w13_dt}")
+        if w2_dt is not None and w2_dt not in ("fp8_143", "uint8"):
+            raise ValueError(f"{op}: w2 must have dtype fp8_143 or uint8 for block_fp8_128, got {w2_dt}")
+        if w13_scale is None or w2_scale is None:
+            raise ValueError(f"{op}: w13_scale and w2_scale are required for block_fp8_128")
+        _check_tensor_meta(op, "w13", w13_shp, None, w13_nb, expected_numel=eff_el_resolved * eff_h * 2 * eff_i)
+        _check_tensor_meta(op, "w2", w2_shp, None, w2_nb, expected_numel=eff_el_resolved * eff_i * eff_h)
+        n13_b, h_b, i_b = (2 * eff_i + 127) // 128, (eff_h + 127) // 128, (eff_i + 127) // 128
+        _check_tensor_meta(op, "w13_scale", w13s_shp, w13s_dt, w13s_nb, expected_dtype="float32", expected_numel=eff_el_resolved * h_b * n13_b)
+        _check_tensor_meta(op, "w2_scale", w2s_shp, w2s_dt, w2s_nb, expected_dtype="float32", expected_numel=eff_el_resolved * i_b * h_b)
+    else:
+        # OCP MXFP4
+        if eff_h % 32 != 0 or eff_i % 32 != 0:
+            raise ValueError(f"{op}: mxfp4 requires hidden_dim and inter_dim divisible by 32")
+        if w13_scale is None or w2_scale is None:
+            raise ValueError(f"{op}: w13_scale and w2_scale are required for mxfp4")
+        _check_tensor_meta(op, "w13", w13_shp, w13_dt, w13_nb, expected_dtype="uint8", expected_numel=eff_el_resolved * eff_h * eff_i)
+        _check_tensor_meta(op, "w13_scale", w13s_shp, w13s_dt, w13s_nb, expected_dtype="uint8", expected_numel=eff_el_resolved * (eff_h // 32) * 2 * eff_i)
+        _check_tensor_meta(op, "w2", w2_shp, w2_dt, w2_nb, expected_dtype="uint8", expected_numel=eff_el_resolved * eff_i * (eff_h // 2))
+        _check_tensor_meta(op, "w2_scale", w2s_shp, w2s_dt, w2s_nb, expected_dtype="uint8", expected_numel=eff_el_resolved * (eff_i // 32) * eff_h)
+
+    cfg = _build_moe_config(
+        num_tokens=eff_t,
+        hidden_dim=eff_h,
+        inter_dim=eff_i,
+        num_experts=eff_e,
+        top_k=top_k,
+        local_begin=local_begin,
+        local_experts=eff_el,
+        quant_mode=quant_mode,
+        scoring_mode=scoring_mode,
+        act_mode=act_mode,
+        exec_mode=exec_mode,
+        mme_capacity=mme_capacity,
+        renormalize=renormalize,
+        routed_scale=routed_scale,
+        clamp_limit=clamp_limit,
+        out_dtype=eff_odt,
+    )
+
+    # Validate caller HBM workspace capacity when plan requires HBM scratch
+    if hbm_workspace is not None and ws_nb is not None:
+        lib = get_lib()
+        q_fn = getattr(lib, "fig_moe_plan_query", None)
+        if q_fn is not None:
+            pinfo = FigMoePlanInfo()
+            sram_used_fn = getattr(lib, "fig_context_sram_used", None)
+            sram_used = int(sram_used_fn(eff_ctx.handle)) if sram_used_fn is not None else 0
+            sram_rem = max(0, eff_ctx.sram_capacity - sram_used)
+            if q_fn(ctypes.byref(cfg), ctypes.c_uint64(sram_rem), ctypes.byref(pinfo)) == 0:
+                if pinfo.fits_in_sram == 0 and ws_nb < int(pinfo.workspace_bytes):
+                    raise ValueError(
+                        f"{op}: hbm_workspace too small ({ws_nb} < required {int(pinfo.workspace_bytes)} bytes)"
+                    )
+
+    check_status(
+        get_lib().fig_moe_block(
+            eff_ctx.handle,
+            ctypes.byref(cfg),
+            x_addr,
+            wr_addr,
+            cb_addr,
+            w13_addr,
+            w13s_addr,
+            w2_addr,
+            w2s_addr,
+            res_addr,
+            o_addr,
+            ws_addr,
+        )
+    )
+    eff_ctx._pin_op_owners((x_own, wr_own, cb_own, w13_own, w13s_own, w2_own, w2s_own, res_own, o_own, ws_own))
     return out
