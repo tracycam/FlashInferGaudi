@@ -1279,6 +1279,39 @@ def test_gaudi_comm_host_validation_and_stub(monkeypatch):
             calls.append(("ar", int(comm.value), int(grt_ctx.value), int(s_addr.addr), int(r_addr.addr), int(count.value)))
             return _capi.FIG_OK
 
+        def grt_comm_all_reduce_bf16_sum_on_comm_stream(self, comm, grt_ctx, s_addr, r_addr, count):
+            calls.append(("ar_comm", int(comm.value), int(grt_ctx.value), int(s_addr.addr), int(r_addr.addr), int(count.value)))
+            return _capi.FIG_OK
+
+        def grt_event_record_compute(self, grt_ctx, out_ev):
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            calls.append(("ev_rec_comp", int(grt_ctx.value), h))
+            out_ev._obj.value = h
+            return _capi.FIG_OK
+
+        def grt_event_record_comm(self, comm, out_ev):
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            calls.append(("ev_rec_comm", int(comm.value), h))
+            out_ev._obj.value = h
+            return _capi.FIG_OK
+
+        def grt_stream_wait_event(self, grt_ctx, ev):
+            calls.append(("comp_wait_ev", int(grt_ctx.value), int(ev.value)))
+            return _capi.FIG_OK
+
+        def grt_comm_wait_event(self, comm, ev):
+            calls.append(("comm_wait_ev", int(comm.value), int(ev.value)))
+            return _capi.FIG_OK
+
+        def grt_event_sync(self, ev):
+            calls.append(("ev_sync", int(ev.value)))
+            return _capi.FIG_OK
+
+        def grt_event_destroy(self, ev):
+            calls.append(("ev_destroy", int(ev.value)))
+
     stub = CommStubLib()
     for mod in (_capi, "flashinfer_gaudi.device", "flashinfer_gaudi.ops", "flashinfer_gaudi.comm"):
         if isinstance(mod, str):
@@ -1305,6 +1338,31 @@ def test_gaudi_comm_host_validation_and_stub(monkeypatch):
 
     comm.all_reduce(buf)
     assert calls[-1] == ("ar", 77, 0xBEEF, buf.data_ptr(), buf.data_ptr(), 1024)
+
+    # Fork-Join cross-stream event + comm-stream AllReduce sequence
+    ev_fork = ctx.record_event()
+    ev_fork_h = calls[-1][2]
+    assert calls[-1] == ("ev_rec_comp", 0xBEEF, ev_fork_h)
+    comm.wait_event(ev_fork)
+    assert calls[-1] == ("comm_wait_ev", 77, ev_fork_h)
+    comm.all_reduce(buf, on_comm_stream=True)
+    assert calls[-1] == ("ar_comm", 77, 0xBEEF, buf.data_ptr(), buf.data_ptr(), 1024)
+    ev_join = comm.record_event()
+    ev_join_h = calls[-1][2]
+    assert calls[-1] == ("ev_rec_comm", 77, ev_join_h)
+    ctx.wait_event(ev_join)
+    assert calls[-1] == ("comp_wait_ev", 0xBEEF, ev_join_h)
+    ev_join.synchronize()
+    assert calls[-1] == ("ev_sync", ev_join_h)
+    ev_fork.close()
+    assert calls[-1] == ("ev_destroy", ev_fork_h)
+    ev_join.close()
+    assert calls[-1] == ("ev_destroy", ev_join_h)
+
+    with pytest.raises(RuntimeError, match="closed"):
+        ctx.wait_event(ev_join)
+    with pytest.raises(TypeError, match="GaudiEvent"):
+        comm.wait_event(123)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="bfloat16"):
         comm.all_reduce(bad_f32)

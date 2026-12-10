@@ -584,6 +584,30 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             lib.grt_comm_all_reduce_bf16_sum.argtypes = [vp, vp, FigAddr, FigAddr, sz]
             lib.grt_comm_all_reduce_bf16_sum.restype = i32
 
+        if hasattr(lib, "grt_event_record_compute"):
+            lib.grt_event_record_compute.argtypes = [vp, pvp]
+            lib.grt_event_record_compute.restype = i32
+
+            lib.grt_event_record_comm.argtypes = [vp, pvp]
+            lib.grt_event_record_comm.restype = i32
+
+            lib.grt_stream_wait_event.argtypes = [vp, vp]
+            lib.grt_stream_wait_event.restype = i32
+
+            lib.grt_comm_wait_event.argtypes = [vp, vp]
+            lib.grt_comm_wait_event.restype = i32
+
+            lib.grt_event_sync.argtypes = [vp]
+            lib.grt_event_sync.restype = i32
+
+            lib.grt_event_destroy.argtypes = [vp]
+            lib.grt_event_destroy.restype = None
+
+            lib.grt_comm_all_reduce_bf16_sum_on_comm_stream.argtypes = [
+                vp, vp, FigAddr, FigAddr, sz
+            ]
+            lib.grt_comm_all_reduce_bf16_sum_on_comm_stream.restype = i32
+
 
 def get_lib() -> ctypes.CDLL:
     global _LIB

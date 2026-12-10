@@ -16,6 +16,44 @@ from .device import GaudiContext, _shape_numel, extract_device_view
 from .ops import _check_tensor_meta, _resolve_operand
 
 
+class GaudiEvent:
+    """Thin RAII wrapper around GaudiRT `grt_event_t` for cross-stream Eager & Fork-Join Graph sync."""
+
+    def __init__(self, handle: ctypes.c_void_p) -> None:
+        if not handle:
+            raise ValueError("GaudiEvent: null native grt_event_t handle")
+        self._handle: Optional[ctypes.c_void_p] = handle
+
+    def _require_handle(self) -> ctypes.c_void_p:
+        if self._handle is None:
+            raise RuntimeError("GaudiEvent is closed")
+        return self._handle
+
+    def synchronize(self) -> None:
+        h = self._require_handle()
+        check_grt_status(get_lib().grt_event_sync(h))
+
+    def close(self) -> None:
+        if self._handle is not None:
+            try:
+                get_lib().grt_event_destroy(self._handle)
+            except Exception:
+                pass
+            self._handle = None
+
+    def __enter__(self) -> "GaudiEvent":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class GaudiComm:
     """Thin RAII wrapper around GaudiRT `grt_comm_t` bound to a shared `GaudiContext`.
 
@@ -141,18 +179,46 @@ class GaudiComm:
             get_lib().grt_comm_unregister_buffer(h, ctypes.c_uint64(v.data_ptr))
         )
 
+    def record_event(self) -> GaudiEvent:
+        """Record a completion/capture event on this Comm's logical Comm stream."""
+        h = self._require_handle()
+        lib = get_lib()
+        if not hasattr(lib, "grt_event_record_comm"):
+            raise RuntimeError(
+                "libgaudirt_c.so does not export grt_event_record_comm (rebuild GaudiRT)"
+            )
+        out = ctypes.c_void_p()
+        check_grt_status(lib.grt_event_record_comm(h, ctypes.byref(out)))
+        return GaudiEvent(out)
+
+    def wait_event(self, event: GaudiEvent) -> None:
+        """Order this Comm's logical Comm stream after `event` (Fork edge in Eager & Graph)."""
+        h = self._require_handle()
+        if not isinstance(event, GaudiEvent):
+            raise TypeError("GaudiComm.wait_event: event must be a GaudiEvent")
+        lib = get_lib()
+        if not hasattr(lib, "grt_comm_wait_event"):
+            raise RuntimeError(
+                "libgaudirt_c.so does not export grt_comm_wait_event (rebuild GaudiRT)"
+            )
+        check_grt_status(lib.grt_comm_wait_event(h, event._require_handle()))
+
     def all_reduce(
         self,
         send: Any,
         recv: Any = None,
         *,
         ctx: Optional[GaudiContext] = None,
+        on_comm_stream: bool = False,
     ) -> Any:
-        """BF16 Sum AllReduce on this Comm's shared GaudiContext Compute Stream.
+        """BF16 Sum AllReduce on Compute Stream (`on_comm_stream=False`) or logical Comm stream.
 
         Works identically in Eager mode and inside `with ctx.graph() as g:` capture
         (supporting `PatchParam` hot-patching onto collectively registered buffers).
         When `recv is None`, executes in-place (`recv = send`).
+        When `on_comm_stream=True`, executes in-place on this Comm's logical stream for
+        Fork-Join Compute || Comm overlap (order with `comm.wait_event(ctx.record_event())`
+        and join back via `ctx.wait_event(comm.record_event())`).
         """
         h = self._require_handle()
         eff_ctx = self._ctx if ctx is None else ctx
@@ -187,8 +253,18 @@ class GaudiComm:
             expected_numel=count,
             min_bytes=count * 2,
         )
+        lib = get_lib()
+        if on_comm_stream:
+            if not hasattr(lib, "grt_comm_all_reduce_bf16_sum_on_comm_stream"):
+                raise RuntimeError(
+                    "libgaudirt_c.so does not export grt_comm_all_reduce_bf16_sum_on_comm_stream "
+                    "(rebuild GaudiRT)"
+                )
+            fn = lib.grt_comm_all_reduce_bf16_sum_on_comm_stream
+        else:
+            fn = lib.grt_comm_all_reduce_bf16_sum
         check_grt_status(
-            get_lib().grt_comm_all_reduce_bf16_sum(
+            fn(
                 h,
                 ctypes.c_void_p(grt_ctx_addr),
                 s_addr,

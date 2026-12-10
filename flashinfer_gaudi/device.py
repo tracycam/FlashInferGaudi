@@ -624,6 +624,44 @@ class GaudiContext:
             self._inflight_refs.append((seq, tuple(kept)))
         self._reap_inflight()
 
+    def record_event(self) -> Any:
+        """Record a completion/capture event on this context's Compute Stream."""
+        from .comm import GaudiEvent
+        from ._capi import check_grt_status
+
+        grt_h = self.grt_handle
+        if not grt_h:
+            raise RuntimeError("GaudiContext.record_event: null grt_context_t* handle")
+        lib = get_lib()
+        if not hasattr(lib, "grt_event_record_compute"):
+            raise RuntimeError(
+                "libgaudirt_c.so does not export grt_event_record_compute (rebuild GaudiRT)"
+            )
+        out = ctypes.c_void_p()
+        check_grt_status(
+            lib.grt_event_record_compute(ctypes.c_void_p(grt_h), ctypes.byref(out))
+        )
+        return GaudiEvent(out)
+
+    def wait_event(self, event: Any) -> None:
+        """Order this context's Compute Stream after `event` (Join edge in Eager & Graph)."""
+        from .comm import GaudiEvent
+        from ._capi import check_grt_status
+
+        if not isinstance(event, GaudiEvent):
+            raise TypeError("GaudiContext.wait_event: event must be a GaudiEvent")
+        grt_h = self.grt_handle
+        if not grt_h:
+            raise RuntimeError("GaudiContext.wait_event: null grt_context_t* handle")
+        lib = get_lib()
+        if not hasattr(lib, "grt_stream_wait_event"):
+            raise RuntimeError(
+                "libgaudirt_c.so does not export grt_stream_wait_event (rebuild GaudiRT)"
+            )
+        check_grt_status(
+            lib.grt_stream_wait_event(ctypes.c_void_p(grt_h), event._require_handle())
+        )
+
     def synchronize(self) -> None:
         check_status(get_lib().fig_context_sync(self.handle))
         last_seq = int(get_lib().fig_context_last_submit_seq(self.handle))
