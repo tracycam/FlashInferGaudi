@@ -713,7 +713,9 @@ int32_t fig_moe_block(fig_context_t* ctx,
                       w2, w2_scale, residual, out, hbm_workspace},
                      "fig_moe_block");
     const auto mcfg = parse_moe_config(*cfg, "fig_moe_block");
-    const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram.remaining());
+    const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
+    const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
+    const auto plan = gaudirt::ops::MoePlan::plan(mcfg, aligned_rem);
     gaudirt::ops::moe_block(
         gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt), sram, plan,
         to_addr_ref(x_bf16),
