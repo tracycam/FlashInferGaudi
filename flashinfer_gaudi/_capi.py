@@ -45,6 +45,9 @@ FIG_SRAM_CAPACITY_DEFAULT = (1 << 64) - 1
 FIG_UNKNOWN_BYTES = (1 << 64) - 1
 
 FIG_RELEASE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+GRT_OOB_ALLGATHER_FN = ctypes.CFUNCTYPE(
+    ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t
+)
 
 
 class FigAddr(ctypes.Structure):
@@ -561,6 +564,26 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.fig_moe_block.restype = i32
 
+        # Direct L3a GaudiRT C11 Comm ABI symbols (resolved transitively via libgaudirt_c.so)
+        if hasattr(lib, "grt_comm_create"):
+            lib.grt_last_error.argtypes = []
+            lib.grt_last_error.restype = cstr
+
+            lib.grt_comm_create.argtypes = [vp, u32, u32, GRT_OOB_ALLGATHER_FN, vp, pvp]
+            lib.grt_comm_create.restype = i32
+
+            lib.grt_comm_destroy.argtypes = [vp]
+            lib.grt_comm_destroy.restype = None
+
+            lib.grt_comm_register_buffer.argtypes = [vp, u64, sz]
+            lib.grt_comm_register_buffer.restype = i32
+
+            lib.grt_comm_unregister_buffer.argtypes = [vp, u64]
+            lib.grt_comm_unregister_buffer.restype = i32
+
+            lib.grt_comm_all_reduce_bf16_sum.argtypes = [vp, vp, FigAddr, FigAddr, sz]
+            lib.grt_comm_all_reduce_bf16_sum.restype = i32
+
 
 def get_lib() -> ctypes.CDLL:
     global _LIB
@@ -580,6 +603,19 @@ def check_status(rc: int) -> None:
         return
     raw = get_lib().fig_last_error()
     msg = raw.decode("utf-8", errors="replace") if raw else f"FlashInferGaudi error code {rc}"
+    if rc == FIG_ERR_INVALID_ARG:
+        raise ValueError(msg)
+    if rc == FIG_ERR_UNSUPPORTED:
+        raise NotImplementedError(msg)
+    raise RuntimeError(msg)
+
+
+def check_grt_status(rc: int) -> None:
+    if rc == FIG_OK:
+        return
+    lib = get_lib()
+    raw = lib.grt_last_error() if hasattr(lib, "grt_last_error") else None
+    msg = raw.decode("utf-8", errors="replace") if raw else f"GaudiRT C API error code {rc}"
     if rc == FIG_ERR_INVALID_ARG:
         raise ValueError(msg)
     if rc == FIG_ERR_UNSUPPORTED:

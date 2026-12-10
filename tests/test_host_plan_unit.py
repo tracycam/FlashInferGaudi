@@ -1176,3 +1176,141 @@ def test_recording_stub_new_composable_ops_validation(monkeypatch):
         fig.moe_block(x, wr, w13_mx, w2_mx, norm, top_k=2, quant_mode="mxfp4")
 
     ctx.close()
+
+
+def test_gaudi_comm_host_validation_and_stub(monkeypatch):
+    """Pure-host validation of GaudiComm C11 FFI binding, OOB trampoline, and dtype/shape guards."""
+    from flashinfer_gaudi import _capi
+    from flashinfer_gaudi.comm import GaudiComm
+
+    calls = []
+    state = {"next_handle": 1, "next_addr": 0x4000_0000, "bufs": {}, "oob_cb": None}
+
+    class CommStubLib:
+        def fig_has_device_support(self):
+            return 1
+
+        def fig_last_error(self):
+            return b"fig stub error"
+
+        def grt_last_error(self):
+            return b"grt stub error"
+
+        def fig_context_create(self, mod_id, aot, inc, cache, out_ptr):
+            out_ptr._obj.value = 11
+            return _capi.FIG_OK
+
+        def fig_context_destroy(self, ctx):
+            pass
+
+        def fig_context_id(self, ctx):
+            return 101
+
+        def fig_context_module_id(self, ctx):
+            return 2
+
+        def fig_context_handle_count(self, ctx):
+            return 1
+
+        def fig_context_grt_handle(self, ctx):
+            return 0xBEEF
+
+        def fig_context_sync(self, ctx):
+            return _capi.FIG_OK
+
+        def fig_context_last_submit_seq(self, ctx):
+            return len(calls)
+
+        def fig_context_poll_completed_seq(self, ctx):
+            return len(calls)
+
+        def fig_context_sram_capacity(self, ctx):
+            return 48 * 1024 * 1024
+
+        def fig_context_sram_used(self, ctx):
+            return 0
+
+        def fig_context_is_capturing(self, ctx):
+            return 0
+
+        def fig_buffer_alloc(self, ctx, size, out_ptr):
+            sz = int(size.value if hasattr(size, "value") else size)
+            h = state["next_handle"]
+            state["next_handle"] += 1
+            addr = state["next_addr"]
+            state["next_addr"] += ((sz + 4095) // 4096) * 4096
+            state["bufs"][h] = (addr, sz)
+            out_ptr._obj.value = h
+            return _capi.FIG_OK
+
+        def fig_buffer_free(self, handle):
+            pass
+
+        def fig_buffer_addr(self, handle):
+            return state["bufs"][int(handle.value)][0]
+
+        def fig_buffer_size(self, handle):
+            return state["bufs"][int(handle.value)][1]
+
+        def grt_comm_create(self, grt_ctx, rank, ws, oob_cb, user_ctx, out_comm):
+            # Exercise the C->Python OOB callback trampoline with a 4-byte payload!
+            send_b = (ctypes.c_uint8 * 4)(1, 2, 3, 4)
+            recv_b = (ctypes.c_uint8 * (4 * int(ws.value)))()
+            rc = oob_cb(None, ctypes.addressof(send_b), ctypes.addressof(recv_b), 4)
+            if rc != 0:
+                return _capi.FIG_ERR_RUNTIME
+            state["oob_cb"] = oob_cb
+            calls.append(("create", int(grt_ctx.value), int(rank.value), int(ws.value), bytes(recv_b)))
+            out_comm._obj.value = 77
+            return _capi.FIG_OK
+
+        def grt_comm_destroy(self, comm):
+            calls.append(("destroy", int(comm.value)))
+
+        def grt_comm_register_buffer(self, comm, addr, nbytes):
+            calls.append(("reg", int(comm.value), int(addr.value), int(nbytes.value)))
+            return _capi.FIG_OK
+
+        def grt_comm_unregister_buffer(self, comm, addr):
+            calls.append(("unreg", int(comm.value), int(addr.value)))
+            return _capi.FIG_OK
+
+        def grt_comm_all_reduce_bf16_sum(self, comm, grt_ctx, s_addr, r_addr, count):
+            calls.append(("ar", int(comm.value), int(grt_ctx.value), int(s_addr.addr), int(r_addr.addr), int(count.value)))
+            return _capi.FIG_OK
+
+    stub = CommStubLib()
+    for mod in (_capi, "flashinfer_gaudi.device", "flashinfer_gaudi.ops", "flashinfer_gaudi.comm"):
+        if isinstance(mod, str):
+            monkeypatch.setattr(f"{mod}.get_lib", lambda: stub)
+        else:
+            monkeypatch.setattr(mod, "get_lib", lambda: stub)
+    monkeypatch.setattr(_capi, "has_device_support", lambda: True)
+    monkeypatch.setattr("flashinfer_gaudi.device.has_device_support", lambda: True)
+    monkeypatch.setattr("flashinfer_gaudi.comm.has_device_support", lambda: True)
+
+    ctx = GaudiContext(module_id=2)
+    with pytest.raises(ValueError, match="world_size"):
+        GaudiComm(ctx, 0, 1, lambda b: b)
+    with pytest.raises(ValueError, match="rank"):
+        GaudiComm(ctx, 2, 2, lambda b: b)
+
+    comm = GaudiComm(ctx, 0, 2, lambda b: b + b[::-1])
+    assert calls[-1] == ("create", 0xBEEF, 0, 2, bytes([1, 2, 3, 4, 4, 3, 2, 1]))
+
+    buf = ctx.empty((4, 256), dtype="bfloat16")
+    bad_f32 = ctx.empty((4, 256), dtype="float32")
+    comm.register_buffer(buf)
+    assert calls[-1] == ("reg", 77, buf.data_ptr(), 4 * 256 * 2)
+
+    comm.all_reduce(buf)
+    assert calls[-1] == ("ar", 77, 0xBEEF, buf.data_ptr(), buf.data_ptr(), 1024)
+
+    with pytest.raises(ValueError, match="bfloat16"):
+        comm.all_reduce(bad_f32)
+
+    comm.unregister_buffer(buf)
+    assert calls[-1] == ("unreg", 77, buf.data_ptr())
+    comm.close()
+    assert calls[-1] == ("destroy", 77)
+    ctx.close()

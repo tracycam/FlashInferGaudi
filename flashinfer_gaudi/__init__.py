@@ -2,6 +2,7 @@
 """FlashInferGaudi: Thin L3a/L3b Python binding over bare-metal GaudiRT v2.0."""
 
 from ._capi import has_device_support
+from .comm import GaudiComm
 from .device import DeviceTensor, GaudiContext
 from .graph import GaudiGraph, GraphStats, PatchParam
 from .ops import (
@@ -41,6 +42,7 @@ __all__ = [
     "BatchPrefillWithPagedKVCacheWrapper",
     "DeltaWyPlanInfo",
     "DeviceTensor",
+    "GaudiComm",
     "GaudiContext",
     "GaudiGraph",
     "GraphStats",
