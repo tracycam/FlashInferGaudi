@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Paged-attention compiled plan lifecycle, metadata-only GraphExec reuse, topology epoch
-// leases for outer single-graph capture, and composable paged KV-cache append.
+// Paged-attention compiled plan lifecycle, metadata-only GraphExec reuse, generic
+// grt_lease_t workspace/epoch leases for outer single-graph capture, and paged KV append.
 #include "flashinfer_gaudi_internal.hpp"
 
 #include <algorithm>
@@ -88,7 +88,7 @@ PlanTopologyKey make_plan_topology_key(const BuiltBatchPlan& built, size_t sram_
   return key;
 }
 
-int32_t submit_append_paged_kv(FigContextImpl& c,
+int32_t submit_append_paged_kv(grt_context_t* grt,
                                fig_addr_t key_addr,
                                fig_addr_t value_addr,
                                fig_addr_t dev_slots_addr,
@@ -102,7 +102,9 @@ int32_t submit_append_paged_kv(FigContextImpl& c,
                                uint32_t kv_layout,
                                std::vector<gaudirt::Buffer> temp_bufs = {}) {
   if (nnz == 0u) return FIG_OK;
-  if (!c.stream.is_capturing()) {
+  auto& stream = gaudirt::capi::stream(grt);
+  auto& cache = gaudirt::capi::kernel_cache(grt);
+  if (!stream.is_capturing()) {
     require_eager_fixed(key_addr, "append_paged_kv");
     require_eager_fixed(value_addr, "append_paged_kv");
     require_eager_fixed(dev_slots_addr, "append_paged_kv");
@@ -126,7 +128,7 @@ int32_t submit_append_paged_kv(FigContextImpl& c,
   }
   const gaudirt::ops::KvLayout lay =
       (kv_layout == FIG_KV_HND) ? gaudirt::ops::KvLayout::HND : gaudirt::ops::KvLayout::NHD;
-  gaudirt::ops::kv_store_inplace(c.stream, c.cache,
+  gaudirt::ops::kv_store_inplace(stream, cache,
                                  to_addr_ref(key_addr),
                                  to_addr_ref(value_addr),
                                  to_addr_ref(dev_slots_addr),
@@ -135,7 +137,7 @@ int32_t submit_append_paged_kv(FigContextImpl& c,
                                  nnz, num_kv_heads, head_dim,
                                  static_cast<uint32_t>(max_slots64),
                                  lay, page_size);
-  if (c.stream.is_capturing()) {
+  if (stream.is_capturing()) {
     const size_t kv_in_bytes = checked_mul_sz(
         checked_mul_sz(nnz, num_kv_heads, "append_paged_kv"),
         checked_mul_sz(head_dim, 2u, "append_paged_kv"),
@@ -145,11 +147,13 @@ int32_t submit_append_paged_kv(FigContextImpl& c,
         checked_mul_sz(static_cast<size_t>(max_slots64), num_kv_heads, "append_paged_kv"),
         checked_mul_sz(head_dim, 2u, "append_paged_kv"),
         "append_paged_kv");
-    c.track_op_operands(
+    track_fig_operands(
+        grt,
         {{key_addr, kv_in_bytes}, {value_addr, kv_in_bytes}, {dev_slots_addr, slots_bytes}},
         {{k_cache_addr, cache_bytes}, {v_cache_addr, cache_bytes}});
   } else {
-    c.record_submission(
+    gaudirt::capi::record_submission(
+        grt,
         /*read_addrs=*/{key_addr.addr, value_addr.addr, dev_slots_addr.addr},
         /*write_addrs=*/{k_cache_addr.addr, v_cache_addr.addr},
         std::move(temp_bufs));
@@ -160,9 +164,8 @@ int32_t submit_append_paged_kv(FigContextImpl& c,
 }  // namespace
 
 struct fig_compiled_plan_t {
-  std::shared_ptr<FigContextImpl> owner;
-  std::shared_ptr<FigBufferImpl> workspace_buf;
-  std::shared_ptr<PlanLease> lease;
+  grt_context_t* owner = nullptr;
+  grt_lease_t* lease = nullptr;
   fig_plan_summary_t summary{};
   uint64_t workspace_addr = 0;
   size_t workspace_used_bytes = 0;
@@ -173,29 +176,21 @@ struct fig_compiled_plan_t {
   gaudirt::Event last_run_ev;
 
   ~fig_compiled_plan_t() {
-    if (lease) {
-      lease->alive.store(false, std::memory_order_release);
-    }
     if (last_run_ev.valid()) {
       try {
         last_run_ev.sync();
       } catch (...) {
       }
     }
+    if (lease) {
+      // Drains any in-flight outer GraphExec uses of this workspace, invalidates future outer
+      // launches bound to this lease, and releases the exclusive interval claim.
+      grt_lease_destroy(lease);
+      lease = nullptr;
+    }
     if (owner) {
-      // Also drain any in-flight outer GraphExec reading this workspace BEFORE releasing
-      // the exclusive workspace claim to another wrapper.
-      if (workspace_addr != 0ull && workspace_used_bytes > 0u) {
-        try {
-          owner->wait_for_host_write(workspace_addr, workspace_used_bytes);
-        } catch (...) {
-        }
-      }
-      owner->release_workspace_claim(this);
-      try {
-        owner->reap_completed();
-      } catch (...) {
-      }
+      grt_context_destroy(owner);
+      owner = nullptr;
     }
   }
 };
@@ -209,7 +204,7 @@ int32_t fig_compiled_plan_create(fig_context_t* ctx,
                                  fig_compiled_plan_t** out_plan,
                                  fig_plan_summary_t* out_summary) {
   clear_last_error();
-  if (!ctx || !ctx->impl || !req || !out_plan) {
+  if (!ctx || !ctx->grt || !req || !out_plan) {
     set_last_error("fig_compiled_plan_create: null argument");
     return FIG_ERR_INVALID_ARG;
   }
@@ -218,13 +213,16 @@ int32_t fig_compiled_plan_create(fig_context_t* ctx,
     if (workspace_addr == 0ull) {
       throw std::invalid_argument("fig_compiled_plan_create: workspace_addr is null");
     }
-    auto& c = *ctx->impl;
-    if (c.stream.is_capturing()) {
+    grt_context_t* grt = ctx->grt;
+    auto& stream = gaudirt::capi::stream(grt);
+    auto& cache = gaudirt::capi::kernel_cache(grt);
+    auto& sram = gaudirt::capi::sram_arena(grt);
+    if (stream.is_capturing()) {
       throw std::runtime_error(
           "fig_compiled_plan_create: cannot call plan() while stream is capturing; "
           "call plan() before entering ctx.graph(), then call wrapper.record() inside");
     }
-    auto built = build_batch_plan(*req, c.sram.remaining());
+    auto built = build_batch_plan(*req, sram.remaining());
     const size_t need_bytes = static_cast<size_t>(built.summary.gather_index_bytes);
     if (workspace_bytes < need_bytes) {
       std::ostringstream oss;
@@ -232,22 +230,28 @@ int32_t fig_compiled_plan_create(fig_context_t* ctx,
           << " bytes, need >= " << need_bytes << " bytes for flat paged gather indices)";
       throw std::invalid_argument(oss.str());
     }
-    if (need_bytes > 0u && c.has_active_workspace_overlap(workspace_addr, need_bytes)) {
-      throw std::invalid_argument(
-          "FlashInferGaudi: workspace gather region overlaps an active compiled plan; "
-          "give concurrent wrappers separate workspace buffers or disjoint byte_slice() ranges, "
-          "or call end_forward()/close() on the previous wrapper first");
-    }
 
-    const size_t sram_mark = c.sram.used();
+    // Claim exclusive lease first so concurrent overlapping wrappers fail fast before compiling.
+    grt_lease_t* raw_lease = nullptr;
+    const int32_t lease_rc = grt_lease_create(grt, workspace_addr, need_bytes, &raw_lease);
+    if (lease_rc != GRT_OK) {
+      std::ostringstream oss;
+      oss << "FlashInferGaudi: workspace gather region overlaps an active compiled plan ("
+          << grt_last_error() << ")";
+      throw std::invalid_argument(oss.str());
+    }
+    std::unique_ptr<grt_lease_t, decltype(&grt_lease_destroy)> lease_guard(
+        raw_lease, &grt_lease_destroy);
+
+    const size_t sram_mark = sram.used();
     PlanTopologyKey topo = make_plan_topology_key(built, sram_mark);
 
     auto compiled = gaudirt::ops::CompiledAttention::compile_batch_paged(
-        c.stream, c.cache, c.sram, built.plan, built.max_slots);
+        stream, cache, sram, built.plan, built.max_slots);
 
     if (need_bytes > 0u) {
-      c.wait_for_host_write(workspace_addr, need_bytes);
-      c.dev->copy_h2d(workspace_addr, built.plan.flat_gather_indices.data(), need_bytes);
+      check_grt_throw(grt_lease_wait_and_copy_h2d(
+          lease_guard.get(), built.plan.flat_gather_indices.data(), need_bytes, need_bytes));
     }
 
     built.summary.num_segments = static_cast<uint32_t>(compiled.num_segments());
@@ -255,14 +259,12 @@ int32_t fig_compiled_plan_create(fig_context_t* ctx,
     built.summary.total_tpc_ops = compiled.total_tpc_ops();
     built.summary.total_virtual_sob_waits = compiled.total_virtual_sob_waits();
 
-    auto lease = std::make_shared<PlanLease>();
-    lease->workspace_addr = workspace_addr;
-    lease->workspace_bytes = need_bytes;
+    grt_context_t* retained_owner = nullptr;
+    check_grt_throw(grt_context_retain(grt, &retained_owner));
 
     auto handle = std::make_unique<fig_compiled_plan_t>();
-    handle->owner = ctx->impl;
-    handle->workspace_buf = c.find_containing_buffer(workspace_addr);
-    handle->lease = std::move(lease);
+    handle->owner = retained_owner;
+    handle->lease = lease_guard.release();
     handle->summary = built.summary;
     handle->workspace_addr = workspace_addr;
     handle->workspace_used_bytes = need_bytes;
@@ -270,9 +272,6 @@ int32_t fig_compiled_plan_create(fig_context_t* ctx,
     handle->built_plan = std::move(built.plan);
     handle->topology = std::move(topo);
     handle->compiled = std::move(compiled);
-    if (need_bytes > 0u) {
-      c.active_ws_claims.push_back(ActiveWorkspaceClaim{handle.get(), workspace_addr, need_bytes});
-    }
 
     if (out_summary) *out_summary = handle->summary;
     *out_plan = handle.release();
@@ -288,18 +287,21 @@ int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
                                  fig_plan_summary_t* out_summary,
                                  uint32_t* out_reused_graph) {
   clear_last_error();
-  if (!plan || !plan->owner || !req) {
+  if (!plan || !plan->owner || !plan->lease || !req) {
     set_last_error("fig_compiled_plan_update: null argument");
     return FIG_ERR_INVALID_ARG;
   }
   if (out_reused_graph) *out_reused_graph = 0u;
   try {
-    auto& c = *plan->owner;
-    if (c.stream.is_capturing()) {
+    grt_context_t* grt = plan->owner;
+    auto& stream = gaudirt::capi::stream(grt);
+    auto& cache = gaudirt::capi::kernel_cache(grt);
+    auto& sram = gaudirt::capi::sram_arena(grt);
+    if (stream.is_capturing()) {
       throw std::runtime_error(
           "fig_compiled_plan_update: cannot call plan() while stream is capturing");
     }
-    auto built = build_batch_plan(*req, c.sram.remaining());
+    auto built = build_batch_plan(*req, sram.remaining());
     const size_t need_bytes = static_cast<size_t>(built.summary.gather_index_bytes);
     if (workspace_bytes < need_bytes) {
       std::ostringstream oss;
@@ -307,24 +309,21 @@ int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
           << " bytes, need >= " << need_bytes << " bytes for flat paged gather indices)";
       throw std::invalid_argument(oss.str());
     }
-    if (need_bytes > 0u &&
-        c.has_active_workspace_overlap(plan->workspace_addr, need_bytes, /*ignore_plan=*/plan)) {
-      throw std::invalid_argument(
-          "FlashInferGaudi: updated workspace gather region overlaps another active compiled plan");
-    }
 
-    const size_t sram_mark = c.sram.used();
+    const size_t sram_mark = sram.used();
     PlanTopologyKey new_topo = make_plan_topology_key(built, sram_mark);
 
     if (new_topo == plan->topology) {
       // Metadata-only fast path: page IDs changed while topology, shapes, config, and max_slots
-      // stayed identical. Keep lease->topology_epoch unchanged so outer graphs remain valid.
+      // stayed identical. Keep lease topology_epoch unchanged so outer graphs remain valid.
+      check_grt_throw(grt_lease_update(plan->lease, need_bytes, /*bump_epoch=*/0u));
       if (plan->last_run_ev.valid()) {
         plan->last_run_ev.sync();
       }
       if (need_bytes > 0u) {
-        c.wait_for_host_write(plan->workspace_addr, need_bytes);
-        c.dev->copy_h2d(plan->workspace_addr, built.plan.flat_gather_indices.data(), need_bytes);
+        check_grt_throw(grt_lease_wait_and_copy_h2d(
+            plan->lease, built.plan.flat_gather_indices.data(), need_bytes,
+            std::max(plan->workspace_used_bytes, need_bytes)));
       }
       built.summary.num_segments = static_cast<uint32_t>(plan->compiled.num_segments());
       built.summary.total_mme_ops = plan->compiled.total_mme_ops();
@@ -334,8 +333,6 @@ int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
       plan->built_plan = std::move(built.plan);
       plan->summary = built.summary;
       plan->workspace_used_bytes = need_bytes;
-      if (plan->lease) plan->lease->workspace_bytes = need_bytes;
-      c.update_workspace_claim(plan, plan->workspace_addr, need_bytes);
       if (out_summary) *out_summary = plan->summary;
       if (out_reused_graph) *out_reused_graph = 1u;
       return FIG_OK;
@@ -343,17 +340,21 @@ int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
 
     // Structural rebuild path: compile replacement FIRST for strong exception safety.
     auto new_compiled = gaudirt::ops::CompiledAttention::compile_batch_paged(
-        c.stream, c.cache, c.sram, built.plan, built.max_slots);
+        stream, cache, sram, built.plan, built.max_slots);
+
+    // Validate resize & bump epoch atomically; if overlap fails, old plan & epoch remain intact.
+    const size_t prev_bytes = plan->workspace_used_bytes;
+    check_grt_throw(grt_lease_update(plan->lease, need_bytes, /*bump_epoch=*/1u));
 
     if (plan->last_run_ev.valid()) {
       plan->last_run_ev.sync();
     }
-    const size_t drain_bytes = std::max(plan->workspace_used_bytes, need_bytes);
+    const size_t drain_bytes = std::max(prev_bytes, need_bytes);
     if (drain_bytes > 0u) {
-      c.wait_for_host_write(plan->workspace_addr, drain_bytes);
-    }
-    if (need_bytes > 0u) {
-      c.dev->copy_h2d(plan->workspace_addr, built.plan.flat_gather_indices.data(), need_bytes);
+      check_grt_throw(grt_lease_wait_and_copy_h2d(
+          plan->lease,
+          need_bytes > 0u ? built.plan.flat_gather_indices.data() : nullptr,
+          need_bytes, drain_bytes));
     }
 
     built.summary.num_segments = static_cast<uint32_t>(new_compiled.num_segments());
@@ -367,11 +368,6 @@ int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
     plan->max_slots = built.max_slots;
     plan->summary = built.summary;
     plan->workspace_used_bytes = need_bytes;
-    if (plan->lease) {
-      plan->lease->workspace_bytes = need_bytes;
-      plan->lease->topology_epoch.fetch_add(1ull, std::memory_order_acq_rel);
-    }
-    c.update_workspace_claim(plan, plan->workspace_addr, need_bytes);
 
     if (out_summary) *out_summary = plan->summary;
     if (out_reused_graph) *out_reused_graph = 0u;
@@ -382,7 +378,7 @@ int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
 }
 
 uint64_t fig_compiled_plan_topology_epoch(const fig_compiled_plan_t* plan) {
-  return (plan && plan->lease) ? plan->lease->topology_epoch.load(std::memory_order_acquire) : 0ull;
+  return (plan && plan->lease) ? grt_lease_epoch(plan->lease) : 0ull;
 }
 
 int32_t fig_compiled_plan_wait(fig_compiled_plan_t* plan) {
@@ -392,7 +388,7 @@ int32_t fig_compiled_plan_wait(fig_compiled_plan_t* plan) {
     if (plan->last_run_ev.valid()) {
       plan->last_run_ev.sync();
     }
-    if (plan->owner) plan->owner->reap_completed();
+    if (plan->owner) (void)grt_context_poll_completed_seq(plan->owner);
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -410,19 +406,21 @@ int32_t fig_compiled_plan_run(fig_compiled_plan_t* plan,
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *plan->owner;
-    if (c.stream.is_capturing()) {
+    grt_context_t* grt = plan->owner;
+    auto& stream = gaudirt::capi::stream(grt);
+    if (stream.is_capturing()) {
       throw std::runtime_error(
           "fig_compiled_plan_run: cannot launch CompiledAttention during active capture; "
           "use wrapper.record() for single-segment plans or run multi-segment plans outside capture");
     }
-    plan->compiled.launch_paged(c.stream,
+    plan->compiled.launch_paged(stream,
                                 q_addr,
                                 k_cache_addr,
                                 v_cache_addr,
                                 plan->workspace_addr,
                                 out_addr);
-    plan->last_run_ev = c.record_submission(
+    plan->last_run_ev = gaudirt::capi::record_submission(
+        grt,
         /*read_addrs=*/{q_addr, k_cache_addr, v_cache_addr, plan->workspace_addr},
         /*write_addrs=*/{out_addr});
     return FIG_OK;
@@ -442,8 +440,11 @@ int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *plan->owner;
-    if (!c.stream.is_capturing()) {
+    grt_context_t* grt = plan->owner;
+    auto& stream = gaudirt::capi::stream(grt);
+    auto& cache = gaudirt::capi::kernel_cache(grt);
+    auto& sram = gaudirt::capi::sram_arena(grt);
+    if (!stream.is_capturing()) {
       throw std::invalid_argument(
           "fig_compiled_plan_record: must be called inside active capture (with ctx.graph())");
     }
@@ -457,7 +458,7 @@ int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
     }
     const fig_addr_t ws_ref{plan->workspace_addr, 0ull, 0u, 0ll};
     gaudirt::ops::batch_paged_attention_sram(
-        c.stream, c.cache, c.sram, plan->built_plan,
+        stream, cache, sram, plan->built_plan,
         to_addr_ref(q_addr),
         to_addr_ref(k_cache_addr),
         to_addr_ref(v_cache_addr),
@@ -474,7 +475,8 @@ int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
         checked_mul_sz(plan->max_slots, scfg.num_kv_heads, "compiled_plan_record"),
         checked_mul_sz(scfg.head_dim, 2u, "compiled_plan_record"),
         "compiled_plan_record");
-    c.track_op_operands(
+    track_fig_operands(
+        grt,
         {{q_addr, q_bytes},
          {k_cache_addr, kv_bytes},
          {v_cache_addr, kv_bytes},
@@ -482,8 +484,7 @@ int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
         {{out_addr, q_bytes}},
         plan->built_plan.max_sram_bytes_required);
     if (plan->lease) {
-      c.capture.recorded_plans.push_back(RecordedPlanDep{
-          plan->lease, plan->lease->topology_epoch.load(std::memory_order_acquire)});
+      check_grt_throw(grt_lease_attach_to_capture(grt, plan->lease));
     }
     return FIG_OK;
   } catch (const std::exception& e) {
@@ -508,13 +509,13 @@ int32_t fig_append_paged_kv_dev_slots(fig_context_t* ctx,
                                       uint32_t page_size,
                                       uint32_t kv_layout) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_append_paged_kv_dev_slots: null ctx");
     return FIG_ERR_INVALID_ARG;
   }
   try {
     return submit_append_paged_kv(
-        *ctx->impl, key_addr, value_addr, dev_slots_addr, nnz,
+        ctx->grt, key_addr, value_addr, dev_slots_addr, nnz,
         k_cache_addr, v_cache_addr, num_kv_heads, head_dim,
         max_num_pages, page_size, kv_layout);
   } catch (const std::exception& e) {
@@ -535,7 +536,7 @@ int32_t fig_append_paged_kv_host_slots(fig_context_t* ctx,
                                        uint32_t page_size,
                                        uint32_t kv_layout) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_append_paged_kv_host_slots: null ctx");
     return FIG_ERR_INVALID_ARG;
   }
@@ -544,21 +545,22 @@ int32_t fig_append_paged_kv_host_slots(fig_context_t* ctx,
     if (!host_slots) {
       throw std::invalid_argument("fig_append_paged_kv_host_slots: host_slots is null");
     }
-    auto& c = *ctx->impl;
-    if (c.stream.is_capturing()) {
+    grt_context_t* grt = ctx->grt;
+    if (grt_context_is_capturing(grt) == 1) {
       throw std::invalid_argument(
           "fig_append_paged_kv_host_slots: cannot allocate temporary host-slot buffer during capture; "
           "upload slots before capture and call append_paged_kv_cache_with_slots()");
     }
-    c.reap_completed();
+    (void)grt_context_poll_completed_seq(grt);
+    auto& dev = gaudirt::capi::device(grt);
     const size_t bytes = static_cast<size_t>(nnz) * sizeof(int32_t);
-    gaudirt::Buffer slots_buf = c.dev->alloc_hbm(bytes);
+    gaudirt::Buffer slots_buf = dev.alloc_hbm(bytes);
     const uint64_t slots_addr = slots_buf.addr();
-    c.dev->copy_h2d(slots_addr, host_slots, bytes);
+    dev.copy_h2d(slots_addr, host_slots, bytes);
     std::vector<gaudirt::Buffer> temps;
     temps.push_back(std::move(slots_buf));
     return submit_append_paged_kv(
-        c,
+        grt,
         fig_addr_t{key_addr, 0ull, 0u, 0ll},
         fig_addr_t{value_addr, 0ull, 0u, 0ll},
         fig_addr_t{slots_addr, 0ull, 0u, 0ll},

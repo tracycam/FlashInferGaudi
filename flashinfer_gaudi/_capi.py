@@ -312,6 +312,12 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         lib.fig_context_retain.argtypes = [vp, pvp]
         lib.fig_context_retain.restype = i32
 
+        lib.fig_context_from_grt.argtypes = [vp, pvp]
+        lib.fig_context_from_grt.restype = i32
+
+        lib.fig_context_grt_handle.argtypes = [vp]
+        lib.fig_context_grt_handle.restype = vp
+
         lib.fig_context_destroy.argtypes = [vp]
         lib.fig_context_destroy.restype = None
 

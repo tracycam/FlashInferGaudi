@@ -36,6 +36,12 @@ if(FLASHINFER_GAUDI_BUILD_DEVICE)
     NO_DEFAULT_PATH
     REQUIRED
   )
+  find_library(GAUDIRT_C_LIB
+    NAMES gaudirt_c
+    PATHS "${GAUDIRT_BUILD_DIR}"
+    NO_DEFAULT_PATH
+    REQUIRED
+  )
 
   add_library(flashinfer_gaudi SHARED
     csrc/flashinfer_gaudi_plan.cpp
@@ -50,6 +56,7 @@ if(FLASHINFER_GAUDI_BUILD_DEVICE)
     "${GAUDIRT_SOURCE_DIR}/include"
   )
   target_link_libraries(flashinfer_gaudi PRIVATE
+    "${GAUDIRT_C_LIB}"
     "${GAUDIRT_OPS_LIB}"
     "${GAUDIRT_CORE_LIB}"
   )
@@ -65,6 +72,7 @@ if(FLASHINFER_GAUDI_BUILD_DEVICE)
       $<TARGET_FILE:flashinfer_gaudi>
       --forbid-ldd "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython"
       --forbid-needed "libSynapse|libhcl|libTPCFuser|libComplexGuid|libtorch|libpython|libscal|libhl-thunk"
+      --require-needed "libgaudirt_c\\.so"
       --require-needed "libgaudirt_ops\\.so"
       --require-needed "libgaudirt\\.so"
   )

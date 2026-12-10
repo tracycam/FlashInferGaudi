@@ -449,6 +449,24 @@ class GaudiContext:
         check_status(get_lib().fig_context_retain(raw_ptr, ctypes.byref(out)))
         return cls(module_id=module_id, _retained_handle=out)
 
+    @classmethod
+    def from_grt_handle(cls, grt_handle: Any, *, module_id: int = 0) -> "GaudiContext":
+        """Retain a shared GaudiRT L3a `grt_context_t*` handle owned by a peer frontend (e.g., torch-gaudirt)."""
+        if not has_device_support():
+            raise RuntimeError(
+                "libflashinfer_gaudi.so was built with FLASHINFER_GAUDI_BUILD_DEVICE=OFF"
+            )
+        raw_ptr = (
+            grt_handle
+            if isinstance(grt_handle, ctypes.c_void_p)
+            else ctypes.c_void_p(int(grt_handle))
+        )
+        if not raw_ptr.value:
+            raise ValueError("from_grt_handle: null grt_context_t* handle")
+        out = ctypes.c_void_p()
+        check_status(get_lib().fig_context_from_grt(raw_ptr, ctypes.byref(out)))
+        return cls(module_id=module_id, _retained_handle=out)
+
     @property
     def handle(self) -> ctypes.c_void_p:
         if self._handle is None:
@@ -458,6 +476,15 @@ class GaudiContext:
     @property
     def native_handle(self) -> int:
         return int(self.handle.value or 0)
+
+    @property
+    def grt_handle(self) -> int:
+        """Underlying shared GaudiRT L3a `grt_context_t*` address for zero-copy peer frontend interop."""
+        fn = getattr(get_lib(), "fig_context_grt_handle", None)
+        if fn is None:
+            return 0
+        ptr = fn(self.handle)
+        return int(ptr or 0)
 
     @property
     def context_id(self) -> int:

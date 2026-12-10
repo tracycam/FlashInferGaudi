@@ -792,8 +792,10 @@ def test_shared_context_borrow_and_composable_outer_graph_capture(gaudi_ctx: fig
     rng = np.random.default_rng(2026)
     ctx_b = fig.GaudiContext.borrow(gaudi_ctx)
     ctx_raw = fig.GaudiContext.from_native_handle(gaudi_ctx.native_handle)
-    assert ctx_b.context_id == gaudi_ctx.context_id == ctx_raw.context_id
-    assert gaudi_ctx.handle_count >= 3
+    ctx_grt = fig.GaudiContext.from_grt_handle(gaudi_ctx.grt_handle)
+    assert gaudi_ctx.grt_handle != 0
+    assert ctx_b.context_id == gaudi_ctx.context_id == ctx_raw.context_id == ctx_grt.context_id
+    assert gaudi_ctx.handle_count >= 4
 
     try:
         seq_q, h_q, h_kv, d, ps = 16, 16, 4, 128, 16
@@ -1039,6 +1041,7 @@ def test_shared_context_borrow_and_composable_outer_graph_capture(gaudi_ctx: fig
         assert not gaudi_ctx.is_capturing
         w16.end_forward()
     finally:
+        ctx_grt.close()
         ctx_raw.close()
         ctx_b.close()
         assert gaudi_ctx.handle_count >= 1

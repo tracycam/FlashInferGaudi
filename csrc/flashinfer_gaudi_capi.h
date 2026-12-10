@@ -300,6 +300,13 @@ int32_t fig_context_create(uint32_t module_id,
 // KernelCache, SramArena, and buffer lifetime registry (for zero-copy peer frontend interop).
 int32_t fig_context_retain(fig_context_t* ctx, fig_context_t** out_ctx);
 
+// Retains an existing GaudiRT L3a `grt_context_t*` handle (passed as opaque void*) owned by a
+// sibling frontend (e.g., PyTorch PrivateUse1) for zero-copy same-stream/same-graph interop.
+int32_t fig_context_from_grt(void* grt_ctx, fig_context_t** out_ctx);
+
+// Returns the underlying `grt_context_t*` handle (borrowed; valid while `ctx` is alive).
+void* fig_context_grt_handle(const fig_context_t* ctx);
+
 // Releases one handle; drains the Compute Stream only when the final context handle closes.
 void fig_context_destroy(fig_context_t* ctx);
 

@@ -13,10 +13,10 @@ namespace {
 
 using namespace flashinfer_gaudi::detail;
 
-void check_eager_refs(const FigContextImpl& c,
+void check_eager_refs(grt_context_t* grt,
                       const std::initializer_list<fig_addr_t>& refs,
                       const char* op_name) {
-  if (!c.stream.is_capturing()) {
+  if (!gaudirt::capi::stream(grt).is_capturing()) {
     for (const auto& r : refs) {
       require_eager_fixed(r, op_name);
     }
@@ -62,13 +62,13 @@ extern "C" {
 
 int32_t fig_gemm(fig_context_t* ctx, const fig_gemm_params_t* params) {
   clear_last_error();
-  if (!ctx || !ctx->impl || !params) {
+  if (!ctx || !ctx->grt || !params) {
     set_last_error("fig_gemm: null argument");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {params->a, params->b, params->c}, "fig_gemm");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {params->a, params->b, params->c}, "fig_gemm");
     if (params->trans_b > 1u || params->accumulate > 1u) {
       throw std::invalid_argument("fig_gemm: trans_b and accumulate must be 0 or 1");
     }
@@ -92,7 +92,7 @@ int32_t fig_gemm(fig_context_t* ctx, const fig_gemm_params_t* params) {
     gp.stride_b = params->stride_b;
     gp.stride_c = params->stride_c;
 
-    c.stream.gemm(gp);
+    gaudirt::capi::stream(grt).gemm(gp);
 
     const size_t in_b = gaudirt::dtype_size(gp.dtype_in);
     const size_t out_b = gaudirt::dtype_size(gp.dtype_out);
@@ -101,7 +101,7 @@ int32_t fig_gemm(fig_context_t* ctx, const fig_gemm_params_t* params) {
         gp.batch, gp.trans_b ? gp.N : gp.K, gp.trans_b ? gp.K : gp.N,
         gp.ldb, gp.stride_b, in_b, "fig_gemm B");
     const size_t c_bytes = matrix_span_bytes(gp.batch, gp.M, gp.N, gp.ldc, gp.stride_c, out_b, "fig_gemm C");
-    c.track_op_operands({{params->a, a_bytes}, {params->b, b_bytes}}, {{params->c, c_bytes}});
+    track_fig_operands(grt, {{params->a, a_bytes}, {params->b, b_bytes}}, {{params->c, c_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -116,13 +116,13 @@ int32_t fig_edma_copy_2d(fig_context_t* ctx,
                          uint32_t dst_stride,
                          uint32_t src_stride) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_edma_copy_2d: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {dst, src}, "fig_edma_copy_2d");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {dst, src}, "fig_edma_copy_2d");
     gaudirt::EdmaCopy2DParams ep{};
     ep.dst = to_addr_ref(dst);
     ep.src = to_addr_ref(src);
@@ -130,7 +130,7 @@ int32_t fig_edma_copy_2d(fig_context_t* ctx,
     ep.rows = rows;
     ep.dst_stride = dst_stride;
     ep.src_stride = src_stride;
-    c.stream.edma_copy_2d(ep);
+    gaudirt::capi::stream(grt).edma_copy_2d(ep);
 
     const size_t eff_ss = (src_stride == 0u) ? static_cast<size_t>(row_bytes) : static_cast<size_t>(src_stride);
     const size_t eff_ds = (dst_stride == 0u) ? static_cast<size_t>(row_bytes) : static_cast<size_t>(dst_stride);
@@ -142,7 +142,7 @@ int32_t fig_edma_copy_2d(fig_context_t* ctx,
                                  ? 0u
                                  : checked_add_sz(checked_mul_sz(rows - 1u, eff_ds, "fig_edma_copy_2d"),
                                                   row_bytes, "fig_edma_copy_2d");
-    c.track_op_operands({{src, src_bytes}}, {{dst, dst_bytes}});
+    track_fig_operands(grt, {{src, src_bytes}}, {{dst, dst_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -162,18 +162,18 @@ int32_t fig_causal_conv1d_prefill(fig_context_t* ctx,
                                   uint32_t num_tokens,
                                   uint32_t batch_size) {
   clear_last_error();
-  if (!ctx || !ctx->impl || !cfg) {
+  if (!ctx || !ctx->grt || !cfg) {
     set_last_error("fig_causal_conv1d_prefill: null argument");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {x, weight, bias, query_start_loc, cache_indices,
-                         has_initial_state, conv_state, out},
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {x, weight, bias, query_start_loc, cache_indices,
+                           has_initial_state, conv_state, out},
                      "fig_causal_conv1d_prefill");
     const auto ccfg = parse_conv1d_config(*cfg, "fig_causal_conv1d_prefill");
     gaudirt::ops::causal_conv1d_prefill(
-        c.stream, c.cache, ccfg,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt), ccfg,
         to_addr_ref(x), to_addr_ref(weight), to_addr_ref(bias),
         to_addr_ref(query_start_loc), to_addr_ref(cache_indices),
         to_addr_ref(has_initial_state),
@@ -191,7 +191,8 @@ int32_t fig_causal_conv1d_prefill(fig_context_t* ctx,
     const size_t st_bytes = checked_mul_sz(
         checked_mul_sz(ccfg.num_slots, ccfg.state_len, "conv1d"),
         checked_mul_sz(ccfg.dim, 2u, "conv1d"), "conv1d");
-    c.track_op_operands(
+    track_fig_operands(
+        grt,
         {{x, x_bytes}, {weight, w_bytes}, {bias, b_bytes},
          {query_start_loc, qsl_bytes}, {cache_indices, idx_bytes}, {has_initial_state, idx_bytes}},
         {{conv_state, st_bytes}, {out, x_bytes}});
@@ -211,17 +212,17 @@ int32_t fig_causal_conv1d_update(fig_context_t* ctx,
                                  fig_addr_t out,
                                  uint32_t batch_size) {
   clear_last_error();
-  if (!ctx || !ctx->impl || !cfg) {
+  if (!ctx || !ctx->grt || !cfg) {
     set_last_error("fig_causal_conv1d_update: null argument");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {x, weight, bias, state_indices, conv_state, out},
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {x, weight, bias, state_indices, conv_state, out},
                      "fig_causal_conv1d_update");
     const auto ccfg = parse_conv1d_config(*cfg, "fig_causal_conv1d_update");
     gaudirt::ops::causal_conv1d_update(
-        c.stream, c.cache, ccfg,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt), ccfg,
         to_addr_ref(x), to_addr_ref(weight), to_addr_ref(bias),
         to_addr_ref(state_indices),
         to_addr_ref(conv_state), to_addr_ref(out),
@@ -237,7 +238,8 @@ int32_t fig_causal_conv1d_update(fig_context_t* ctx,
     const size_t st_bytes = checked_mul_sz(
         checked_mul_sz(ccfg.num_slots, ccfg.state_len, "conv1d"),
         checked_mul_sz(ccfg.dim, 2u, "conv1d"), "conv1d");
-    c.track_op_operands(
+    track_fig_operands(
+        grt,
         {{x, x_bytes}, {weight, w_bytes}, {bias, b_bytes}, {state_indices, idx_bytes}},
         {{conv_state, st_bytes}, {out, x_bytes}});
     return FIG_OK;
@@ -258,18 +260,18 @@ int32_t fig_delta_rule_prepare_gates(fig_context_t* ctx,
                                      uint32_t raw_dtype,
                                      uint32_t param_dtype) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_delta_rule_prepare_gates: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {a_raw, b_raw, a_log, dt_bias, out_log_decay, out_beta},
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {a_raw, b_raw, a_log, dt_bias, out_log_decay, out_beta},
                      "fig_delta_rule_prepare_gates");
     const auto rdt = parse_fig_dtype(raw_dtype, "fig_delta_rule_prepare_gates");
     const auto pdt = parse_fig_dtype(param_dtype, "fig_delta_rule_prepare_gates");
     gaudirt::ops::delta_rule_prepare_gates(
-        c.stream, c.cache,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt),
         to_addr_ref(a_raw), to_addr_ref(b_raw),
         to_addr_ref(a_log), to_addr_ref(dt_bias),
         to_addr_ref(out_log_decay), to_addr_ref(out_beta),
@@ -279,7 +281,8 @@ int32_t fig_delta_rule_prepare_gates(fig_context_t* ctx,
     const size_t raw_bytes = checked_mul_sz(elems, gaudirt::dtype_size(rdt), "delta_rule_prepare_gates");
     const size_t param_bytes = checked_mul_sz(num_v_heads, gaudirt::dtype_size(pdt), "delta_rule_prepare_gates");
     const size_t out_bytes = checked_mul_sz(elems, sizeof(float), "delta_rule_prepare_gates");
-    c.track_op_operands(
+    track_fig_operands(
+        grt,
         {{a_raw, raw_bytes}, {b_raw, raw_bytes}, {a_log, param_bytes}, {dt_bias, param_bytes}},
         {{out_log_decay, out_bytes}, {out_beta, out_bytes}});
     return FIG_OK;
@@ -290,7 +293,7 @@ int32_t fig_delta_rule_prepare_gates(fig_context_t* ctx,
 
 namespace {
 
-void track_delta_rule_spans(FigContextImpl& c,
+void track_delta_rule_spans(grt_context_t* grt,
                             const gaudirt::ops::DeltaRuleConfig& dcfg,
                             fig_addr_t q, fig_addr_t k, fig_addr_t v,
                             fig_addr_t log_decay, fig_addr_t beta,
@@ -317,7 +320,8 @@ void track_delta_rule_spans(FigContextImpl& c,
       checked_mul_sz(checked_mul_sz(dcfg.head_v_dim, dcfg.head_k_dim, "delta_rule"),
                      gaudirt::dtype_size(dcfg.state_dtype), "delta_rule"),
       "delta_rule");
-  c.track_op_operands(
+  track_fig_operands(
+      grt,
       {{q, qk_bytes}, {k, qk_bytes}, {v, vo_bytes},
        {log_decay, g_bytes}, {beta, beta_bytes},
        {query_start_loc, qsl_bytes}, {cache_indices, idx_bytes}, {has_initial_state, idx_bytes}},
@@ -342,25 +346,25 @@ int32_t fig_delta_rule_recurrent(fig_context_t* ctx,
                                  uint32_t num_tokens,
                                  uint32_t batch_size) {
   clear_last_error();
-  if (!ctx || !ctx->impl || !cfg) {
+  if (!ctx || !ctx->grt || !cfg) {
     set_last_error("fig_delta_rule_recurrent: null argument");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {q, k, v, log_decay, beta, query_start_loc,
-                         cache_indices, has_initial_state, ssm_state, out},
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {q, k, v, log_decay, beta, query_start_loc,
+                           cache_indices, has_initial_state, ssm_state, out},
                      "fig_delta_rule_recurrent");
     const auto dcfg = parse_delta_rule_config(*cfg, "fig_delta_rule_recurrent");
     gaudirt::ops::delta_rule_recurrent(
-        c.stream, c.cache, dcfg,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt), dcfg,
         to_addr_ref(q), to_addr_ref(k), to_addr_ref(v),
         to_addr_ref(log_decay), to_addr_ref(beta),
         to_addr_ref(query_start_loc), to_addr_ref(cache_indices),
         to_addr_ref(has_initial_state),
         to_addr_ref(ssm_state), to_addr_ref(out),
         num_tokens, batch_size);
-    track_delta_rule_spans(c, dcfg, q, k, v, log_decay, beta,
+    track_delta_rule_spans(grt, dcfg, q, k, v, log_decay, beta,
                            query_start_loc, cache_indices, has_initial_state,
                            ssm_state, out, num_tokens, batch_size, 0u);
     return FIG_OK;
@@ -384,26 +388,27 @@ int32_t fig_delta_rule_prefill_wy(fig_context_t* ctx,
                                   uint32_t num_tokens,
                                   uint32_t batch_size) {
   clear_last_error();
-  if (!ctx || !ctx->impl || !cfg) {
+  if (!ctx || !ctx->grt || !cfg) {
     set_last_error("fig_delta_rule_prefill_wy: null argument");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {q, k, v, log_decay, beta, query_start_loc,
-                         cache_indices, has_initial_state, ssm_state, out},
+    grt_context_t* grt = ctx->grt;
+    auto& sram = gaudirt::capi::sram_arena(grt);
+    check_eager_refs(grt, {q, k, v, log_decay, beta, query_start_loc,
+                           cache_indices, has_initial_state, ssm_state, out},
                      "fig_delta_rule_prefill_wy");
     const auto dcfg = parse_delta_rule_config(*cfg, "fig_delta_rule_prefill_wy");
     const auto plan = gaudirt::ops::DeltaRulePlan::plan(
-        dcfg, num_tokens, batch_size, c.sram.remaining());
+        dcfg, num_tokens, batch_size, sram.remaining());
     gaudirt::ops::delta_rule_prefill_wy(
-        c.stream, c.cache, c.sram, plan,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt), sram, plan,
         to_addr_ref(q), to_addr_ref(k), to_addr_ref(v),
         to_addr_ref(log_decay), to_addr_ref(beta),
         to_addr_ref(query_start_loc), to_addr_ref(cache_indices),
         to_addr_ref(has_initial_state),
         to_addr_ref(ssm_state), to_addr_ref(out));
-    track_delta_rule_spans(c, dcfg, q, k, v, log_decay, beta,
+    track_delta_rule_spans(grt, dcfg, q, k, v, log_decay, beta,
                            query_start_loc, cache_indices, has_initial_state,
                            ssm_state, out, num_tokens, batch_size, plan.sram_workspace_bytes);
     return FIG_OK;
@@ -424,13 +429,13 @@ int32_t fig_rms_norm_gated(fig_context_t* ctx,
                            uint32_t norm_before_gate,
                            uint32_t gamma_f32) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_rms_norm_gated: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {x, gate, gamma, out}, "fig_rms_norm_gated");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {x, gate, gamma, out}, "fig_rms_norm_gated");
     if (sigmoid_gate > 1u || norm_before_gate > 1u || gamma_f32 > 1u) {
       throw std::invalid_argument(
           "fig_rms_norm_gated: sigmoid_gate, norm_before_gate, and gamma_f32 must be 0 or 1");
@@ -439,14 +444,14 @@ int32_t fig_rms_norm_gated(fig_context_t* ctx,
       throw std::invalid_argument("fig_rms_norm_gated: eps must be finite and >= 0");
     }
     gaudirt::ops::rms_norm_gated(
-        c.stream, c.cache,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt),
         to_addr_ref(x), to_addr_ref(gate), to_addr_ref(gamma), to_addr_ref(out),
         rows, cols, eps,
         sigmoid_gate == 1u, norm_before_gate == 1u, gamma_f32 == 1u);
 
     const size_t x_bytes = checked_mul_sz(checked_mul_sz(rows, cols, "rms_norm_gated"), 2u, "rms_norm_gated");
     const size_t g_bytes = checked_mul_sz(cols, gamma_f32 == 1u ? 4u : 2u, "rms_norm_gated");
-    c.track_op_operands({{x, x_bytes}, {gate, x_bytes}, {gamma, g_bytes}}, {{out, x_bytes}});
+    track_fig_operands(grt, {{x, x_bytes}, {gate, x_bytes}, {gamma, g_bytes}}, {{out, x_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -462,24 +467,24 @@ int32_t fig_rms_norm(fig_context_t* ctx,
                      float eps,
                      float weight_offset) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_rms_norm: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {x, gamma, out}, "fig_rms_norm");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {x, gamma, out}, "fig_rms_norm");
     if (!std::isfinite(eps) || eps < 0.0f || !std::isfinite(weight_offset)) {
       throw std::invalid_argument("fig_rms_norm: eps must be finite >= 0 and weight_offset finite");
     }
     gaudirt::ops::rms_norm(
-        c.stream, c.cache,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt),
         to_addr_ref(x), to_addr_ref(gamma), to_addr_ref(out),
         rows, cols, eps, weight_offset);
 
     const size_t x_bytes = checked_mul_sz(checked_mul_sz(rows, cols, "rms_norm"), 2u, "rms_norm");
     const size_t g_bytes = checked_mul_sz(cols, 2u, "rms_norm");
-    c.track_op_operands({{x, x_bytes}, {gamma, g_bytes}}, {{out, x_bytes}});
+    track_fig_operands(grt, {{x, x_bytes}, {gamma, g_bytes}}, {{out, x_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -494,22 +499,22 @@ int32_t fig_residual_add(fig_context_t* ctx,
                          uint32_t cols,
                          uint32_t dtype) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_residual_add: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {a, b, out}, "fig_residual_add");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {a, b, out}, "fig_residual_add");
     const auto dt = parse_fig_dtype(dtype, "fig_residual_add");
     gaudirt::ops::residual_add(
-        c.stream, c.cache,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt),
         to_addr_ref(a), to_addr_ref(b), to_addr_ref(out),
         rows, cols, dt);
 
     const size_t bytes = checked_mul_sz(
         checked_mul_sz(rows, cols, "residual_add"), gaudirt::dtype_size(dt), "residual_add");
-    c.track_op_operands({{a, bytes}, {b, bytes}}, {{out, bytes}});
+    track_fig_operands(grt, {{a, bytes}, {b, bytes}}, {{out, bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -527,26 +532,27 @@ int32_t fig_fused_add_rms_norm(fig_context_t* ctx,
                                float eps,
                                float weight_offset) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_fused_add_rms_norm: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {x, residual, gamma, residual_out, norm_out}, "fig_fused_add_rms_norm");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {x, residual, gamma, residual_out, norm_out}, "fig_fused_add_rms_norm");
     if (!std::isfinite(eps) || eps < 0.0f || !std::isfinite(weight_offset)) {
       throw std::invalid_argument(
           "fig_fused_add_rms_norm: eps must be finite >= 0 and weight_offset finite");
     }
     gaudirt::ops::fused_add_rms_norm(
-        c.stream, c.cache,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt),
         to_addr_ref(x), to_addr_ref(residual), to_addr_ref(gamma),
         to_addr_ref(residual_out), to_addr_ref(norm_out),
         rows, cols, eps, weight_offset);
 
     const size_t x_bytes = checked_mul_sz(checked_mul_sz(rows, cols, "fused_add_rms_norm"), 2u, "fused_add_rms_norm");
     const size_t g_bytes = checked_mul_sz(cols, 2u, "fused_add_rms_norm");
-    c.track_op_operands(
+    track_fig_operands(
+        grt,
         {{x, x_bytes}, {residual, x_bytes}, {gamma, g_bytes}},
         {{residual_out, x_bytes}, {norm_out, x_bytes}});
     return FIG_OK;
@@ -570,18 +576,18 @@ int32_t fig_rotary_pos(fig_context_t* ctx,
                        uint32_t max_pos,
                        uint32_t is_neox) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_rotary_pos: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {query, key, positions, cos_sin_cache, query_out, key_out}, "fig_rotary_pos");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {query, key, positions, cos_sin_cache, query_out, key_out}, "fig_rotary_pos");
     if (is_neox > 1u) {
       throw std::invalid_argument("fig_rotary_pos: is_neox must be 0 or 1");
     }
     gaudirt::ops::rotary_pos(
-        c.stream, c.cache,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt),
         to_addr_ref(query), to_addr_ref(key),
         to_addr_ref(positions), to_addr_ref(cos_sin_cache),
         to_addr_ref(query_out), to_addr_ref(key_out),
@@ -597,7 +603,8 @@ int32_t fig_rotary_pos(fig_context_t* ctx,
     const size_t pos_bytes = checked_mul_sz(num_tokens, 4u, "rotary_pos");
     const size_t cs_bytes = checked_mul_sz(
         checked_mul_sz(max_pos, rotary_dim, "rotary_pos"), 2u, "rotary_pos");
-    c.track_op_operands(
+    track_fig_operands(
+        grt,
         {{query, q_bytes}, {key, k_bytes}, {positions, pos_bytes}, {cos_sin_cache, cs_bytes}},
         {{query_out, q_bytes}, {key_out, k_bytes}});
     return FIG_OK;
@@ -613,23 +620,23 @@ int32_t fig_swiglu(fig_context_t* ctx,
                    uint32_t inter_dim,
                    uint32_t dtype) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_swiglu: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {gate_up, out}, "fig_swiglu");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {gate_up, out}, "fig_swiglu");
     const auto dt = parse_fig_dtype(dtype, "fig_swiglu");
     gaudirt::ops::swiglu(
-        c.stream, c.cache,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt),
         to_addr_ref(gate_up), to_addr_ref(out),
         rows, inter_dim, dt);
 
     const size_t eb = gaudirt::dtype_size(dt);
     const size_t out_bytes = checked_mul_sz(checked_mul_sz(rows, inter_dim, "swiglu"), eb, "swiglu");
     const size_t in_bytes = checked_mul_sz(out_bytes, 2u, "swiglu");
-    c.track_op_operands({{gate_up, in_bytes}}, {{out, out_bytes}});
+    track_fig_operands(grt, {{gate_up, in_bytes}}, {{out, out_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -648,13 +655,13 @@ int32_t fig_gated_mul_add(fig_context_t* ctx,
                           uint32_t dtype,
                           uint32_t gate_dtype) {
   clear_last_error();
-  if (!ctx || !ctx->impl) {
+  if (!ctx || !ctx->grt) {
     set_last_error("fig_gated_mul_add: ctx is null");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c, {x, gate, residual, out}, "fig_gated_mul_add");
+    grt_context_t* grt = ctx->grt;
+    check_eager_refs(grt, {x, gate, residual, out}, "fig_gated_mul_add");
     if (sigmoid_gate > 1u || gate_is_row_scalar > 1u) {
       throw std::invalid_argument(
           "fig_gated_mul_add: sigmoid_gate and gate_is_row_scalar must be 0 or 1");
@@ -662,7 +669,7 @@ int32_t fig_gated_mul_add(fig_context_t* ctx,
     const auto dt = parse_fig_dtype(dtype, "fig_gated_mul_add");
     const auto gdt = parse_fig_dtype(gate_dtype, "fig_gated_mul_add");
     gaudirt::ops::gated_mul_add(
-        c.stream, c.cache,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt),
         to_addr_ref(x), to_addr_ref(gate), to_addr_ref(residual), to_addr_ref(out),
         rows, cols,
         sigmoid_gate == 1u, gate_is_row_scalar == 1u, dt, gdt);
@@ -674,7 +681,7 @@ int32_t fig_gated_mul_add(fig_context_t* ctx,
                                   : checked_mul_sz(rows, cols, "gated_mul_add");
     const size_t g_bytes = checked_mul_sz(gate_elems, gaudirt::dtype_size(gdt), "gated_mul_add");
     const size_t res_bytes = (residual.patch_id != 0u || residual.addr != 0ull) ? x_bytes : 0u;
-    c.track_op_operands({{x, x_bytes}, {gate, g_bytes}, {residual, res_bytes}}, {{out, x_bytes}});
+    track_fig_operands(grt, {{x, x_bytes}, {gate, g_bytes}, {residual, res_bytes}}, {{out, x_bytes}});
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -694,20 +701,21 @@ int32_t fig_moe_block(fig_context_t* ctx,
                       fig_addr_t out,
                       fig_addr_t hbm_workspace) {
   clear_last_error();
-  if (!ctx || !ctx->impl || !cfg) {
+  if (!ctx || !ctx->grt || !cfg) {
     set_last_error("fig_moe_block: null argument");
     return FIG_ERR_INVALID_ARG;
   }
   try {
-    auto& c = *ctx->impl;
-    check_eager_refs(c,
+    grt_context_t* grt = ctx->grt;
+    auto& sram = gaudirt::capi::sram_arena(grt);
+    check_eager_refs(grt,
                      {x_bf16, w_router_bf16, correction_bias, w13, w13_scale,
                       w2, w2_scale, residual, out, hbm_workspace},
                      "fig_moe_block");
     const auto mcfg = parse_moe_config(*cfg, "fig_moe_block");
-    const auto plan = gaudirt::ops::MoePlan::plan(mcfg, c.sram.remaining());
+    const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram.remaining());
     gaudirt::ops::moe_block(
-        c.stream, c.cache, c.sram, plan,
+        gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt), sram, plan,
         to_addr_ref(x_bf16),
         to_addr_ref(w_router_bf16), to_addr_ref(correction_bias),
         to_addr_ref(w13), to_addr_ref(w13_scale),
@@ -753,7 +761,8 @@ int32_t fig_moe_block(fig_context_t* ctx,
     }
 
     const size_t ws_bytes = plan.fits_in_sram ? 0u : plan.workspace_bytes;
-    c.track_op_operands(
+    track_fig_operands(
+        grt,
         {{x_bf16, x_bytes}, {w_router_bf16, wr_bytes}, {correction_bias, cb_bytes},
          {w13, w13_bytes}, {w13_scale, w13s_bytes},
          {w2, w2_bytes}, {w2_scale, w2s_bytes},
