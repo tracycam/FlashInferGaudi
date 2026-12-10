@@ -404,9 +404,9 @@ BuiltBatchPlan build_batch_plan(const fig_plan_request_t& req,
   const uint32_t max_slots = static_cast<uint32_t>(max_slots64);
 
   const size_t sram_cap =
-      (req.sram_capacity_bytes > 0ull)
+      (req.sram_capacity_bytes != 0ull && req.sram_capacity_bytes != FIG_SRAM_CAPACITY_DEFAULT)
           ? static_cast<size_t>(req.sram_capacity_bytes)
-          : (default_sram_bytes > 0u ? default_sram_bytes : static_cast<size_t>(kDefaultSramBytes));
+          : default_sram_bytes;
 
   AttentionConfig shared{};
   shared.num_q_heads = req.num_qo_heads;
@@ -647,9 +647,9 @@ int32_t fig_delta_rule_wy_plan_query(const fig_delta_rule_config_t* cfg,
     const auto dcfg = flashinfer_gaudi::detail::parse_delta_rule_config(
         *cfg, "fig_delta_rule_wy_plan_query");
     const size_t sram_cap =
-        (sram_capacity_bytes > 0ull)
-            ? static_cast<size_t>(sram_capacity_bytes)
-            : static_cast<size_t>(flashinfer_gaudi::detail::kDefaultSramBytes);
+        (sram_capacity_bytes == FIG_SRAM_CAPACITY_DEFAULT)
+            ? static_cast<size_t>(flashinfer_gaudi::detail::kDefaultSramBytes)
+            : static_cast<size_t>(sram_capacity_bytes);
     const auto plan = gaudirt::ops::DeltaRulePlan::plan(dcfg, num_tokens, batch_size, sram_cap);
     out_info->num_tokens = plan.num_tokens;
     out_info->batch_size = plan.batch_size;
@@ -683,9 +683,9 @@ int32_t fig_moe_plan_query(const fig_moe_config_t* cfg,
   try {
     const auto mcfg = flashinfer_gaudi::detail::parse_moe_config(*cfg, "fig_moe_plan_query");
     const size_t sram_cap =
-        (sram_capacity_bytes > 0ull)
-            ? static_cast<size_t>(sram_capacity_bytes)
-            : static_cast<size_t>(flashinfer_gaudi::detail::kDefaultSramBytes);
+        (sram_capacity_bytes == FIG_SRAM_CAPACITY_DEFAULT)
+            ? static_cast<size_t>(flashinfer_gaudi::detail::kDefaultSramBytes)
+            : static_cast<size_t>(sram_capacity_bytes);
     const auto plan = gaudirt::ops::MoePlan::plan(mcfg, sram_cap);
     out_info->resolved_mode =
         (plan.resolved_mode == gaudirt::ops::MoeExecMode::HybridMme)

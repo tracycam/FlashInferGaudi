@@ -699,7 +699,8 @@ int32_t fig_moe_block(fig_context_t* ctx,
                       fig_addr_t w2_scale,
                       fig_addr_t residual,
                       fig_addr_t out,
-                      fig_addr_t hbm_workspace) {
+                      fig_addr_t hbm_workspace,
+                      uint64_t hbm_workspace_bytes) {
   clear_last_error();
   if (!ctx || !ctx->grt || !cfg) {
     set_last_error("fig_moe_block: null argument");
@@ -716,6 +717,25 @@ int32_t fig_moe_block(fig_context_t* ctx,
     const size_t aligned_used = (sram.used() + 255u) & ~size_t(255u);
     const size_t aligned_rem = (aligned_used <= sram.capacity()) ? (sram.capacity() - aligned_used) : 0u;
     const auto plan = gaudirt::ops::MoePlan::plan(mcfg, aligned_rem);
+
+    // Single-point HBM workspace validation against the exact plan about to execute.
+    const bool ws_present = (hbm_workspace.patch_id != 0u || hbm_workspace.addr != 0ull);
+    if (!plan.fits_in_sram) {
+      if (!ws_present) {
+        throw std::invalid_argument(
+            "fig_moe_block: plan requires explicit hbm_workspace (" +
+            std::to_string(plan.workspace_bytes) + " bytes; available aligned SRAM = " +
+            std::to_string(aligned_rem) + " bytes)");
+      }
+      if (hbm_workspace_bytes != FIG_UNKNOWN_BYTES &&
+          hbm_workspace_bytes < plan.workspace_bytes) {
+        throw std::invalid_argument(
+            "fig_moe_block: hbm_workspace too small (" +
+            std::to_string(hbm_workspace_bytes) + " < required " +
+            std::to_string(plan.workspace_bytes) + " bytes)");
+      }
+    }
+
     gaudirt::ops::moe_block(
         gaudirt::capi::stream(grt), gaudirt::capi::kernel_cache(grt), sram, plan,
         to_addr_ref(x_bf16),

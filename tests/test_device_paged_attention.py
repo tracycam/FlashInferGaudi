@@ -1048,6 +1048,76 @@ def test_shared_context_borrow_and_composable_outer_graph_capture(gaudi_ctx: fig
         assert gaudi_ctx.hbm_peak_bytes > 0
 
 
+def test_moe_block_single_point_workspace_capacity_guards(gaudi_ctx: fig.GaudiContext):
+    """Real Mod 2 verification that fig_moe_block validates HBM workspace capacity in C++
+    against its single aligned remaining-SRAM plan BEFORE emitting/launching any op:
+      - missing workspace -> rejected (0 submits, NaN sentinel intact)
+      - 1 byte short fixed tensor in Eager & Capture -> rejected before launch/record
+      - 1 byte short shaped PatchParam -> rejected before record
+      - 1 byte short rebind on unshaped PatchParam -> rejected at set_addr()
+      - exact required workspace -> Eager & GraphExec succeed with 0 bit diffs.
+    """
+    t_len, h_dim, i_dim, n_exp, top_k = 4096, 512, 256, 16, 8
+    plan = fig.moe_plan(
+        t_len, h_dim, i_dim, n_exp, top_k,
+        quant_mode="bf16", sram_capacity_bytes=gaudi_ctx.sram_capacity,
+    )
+    assert not plan.fits_in_sram and plan.workspace_bytes > 0
+
+    x = gaudi_ctx.zeros((t_len, h_dim), dtype="bfloat16")
+    wr = gaudi_ctx.zeros((n_exp, h_dim), dtype="bfloat16")
+    w13 = gaudi_ctx.zeros((n_exp, h_dim, 2 * i_dim), dtype="bfloat16")
+    w2 = gaudi_ctx.zeros((n_exp, i_dim, h_dim), dtype="bfloat16")
+    out = gaudi_ctx.empty((t_len, h_dim), dtype="bfloat16")
+    ws_full = gaudi_ctx.empty((plan.workspace_bytes,), dtype="uint8")
+    ws_short = ws_full.byte_slice(0, plan.workspace_bytes - 1, "uint8")
+
+    out.fill_u32(0x7FC07FC0)
+    sub0 = gaudi_ctx.last_submit_seq
+
+    # 1. Missing workspace in Eager -> rejected before launch
+    with pytest.raises(ValueError, match="requires explicit hbm_workspace"):
+        fig.moe_block(x, wr, w13, w2, out, top_k=top_k, quant_mode="bf16")
+    assert gaudi_ctx.last_submit_seq == sub0
+
+    # 2. 1-byte-short fixed workspace in Eager -> rejected before launch
+    with pytest.raises(ValueError, match="hbm_workspace too small"):
+        fig.moe_block(x, wr, w13, w2, out, top_k=top_k, hbm_workspace=ws_short, quant_mode="bf16")
+    assert gaudi_ctx.last_submit_seq == sub0
+    assert int(np.sum(out.to_numpy_u16() != 0x7FC0)) == 0
+
+    # 3. 1-byte-short fixed workspace & shaped PatchParam in Capture -> rejected before recording any op
+    with pytest.raises(ValueError, match="hbm_workspace too small"):
+        with gaudi_ctx.graph():
+            fig.moe_block(x, wr, w13, w2, out, top_k=top_k, hbm_workspace=ws_short, quant_mode="bf16")
+    assert not gaudi_ctx.is_capturing
+
+    with pytest.raises(ValueError, match="hbm_workspace too small"):
+        with gaudi_ctx.graph() as g_bad:
+            p_ws_bad = g_bad.param_addr(ws_short)
+            fig.moe_block(x, wr, w13, w2, out, top_k=top_k, hbm_workspace=p_ws_bad, quant_mode="bf16")
+    assert not gaudi_ctx.is_capturing
+
+    # 4. Unshaped PatchParam records cleanly; rebinding 1-byte-short buffer MUST fail at set_addr()
+    with gaudi_ctx.graph() as g_ok:
+        p_ws = g_ok.param_addr()
+        fig.moe_block(x, wr, w13, w2, out, top_k=top_k, hbm_workspace=p_ws, quant_mode="bf16")
+    with pytest.raises(ValueError):
+        g_ok.set_addr(p_ws, ws_short)
+
+    # 5. Exact required workspace succeeds in both Eager and GraphExec with 0 bit diffs!
+    fig.moe_block(x, wr, w13, w2, out, top_k=top_k, hbm_workspace=ws_full, quant_mode="bf16")
+    eager_u16 = out.to_numpy_u16()
+    assert np.all(np.isfinite(out.to_numpy_f32()))
+
+    out.fill_u32(0x7FC07FC0)
+    g_ok.set_addr(p_ws, ws_full)
+    g_ok.launch()
+    graph_u16 = out.to_numpy_u16()
+    assert int(np.sum(graph_u16 != eager_u16)) == 0
+    g_ok.close()
+
+
 def run_mod2_benchmark() -> None:
     """Real Mod 2 end-to-end plan()/run() latency & SRAM watermark benchmark."""
     with fig.GaudiContext(module_id=MODULE_ID) as ctx:

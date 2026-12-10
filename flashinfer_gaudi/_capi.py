@@ -41,6 +41,9 @@ FIG_KV_HND = 1
 FIG_DELTA_DECAY_SCALAR = 0
 FIG_DELTA_DECAY_PER_KEY = 1
 
+FIG_SRAM_CAPACITY_DEFAULT = (1 << 64) - 1
+FIG_UNKNOWN_BYTES = (1 << 64) - 1
+
 FIG_RELEASE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 
 
@@ -554,6 +557,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
             ctypes.POINTER(FigMoeConfig),
             FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
             FigAddr, FigAddr, FigAddr, FigAddr, FigAddr,
+            u64,
         ]
         lib.fig_moe_block.restype = i32
 

@@ -22,6 +22,8 @@ from ._capi import (
     FIG_MOE_SCORING_SIGMOID,
     FIG_MOE_SCORING_SOFTMAX,
     FIG_MOE_SCORING_SQRT_SOFTPLUS,
+    FIG_SRAM_CAPACITY_DEFAULT,
+    FIG_UNKNOWN_BYTES,
     FigAddr,
     FigCausalConv1dConfig,
     FigDeltaRuleConfig,
@@ -186,6 +188,17 @@ def _build_delta_rule_config(
     return cfg
 
 
+def _encode_sram_capacity(sram_capacity_bytes: Optional[int]) -> int:
+    if sram_capacity_bytes is None:
+        return FIG_SRAM_CAPACITY_DEFAULT
+    val = int(sram_capacity_bytes)
+    if val < 0 or val >= FIG_SRAM_CAPACITY_DEFAULT:
+        raise ValueError(
+            f"sram_capacity_bytes must be None (default 48 MiB) or in [0, UINT64_MAX), got {val}"
+        )
+    return val
+
+
 def delta_rule_wy_plan(
     num_k_heads: int,
     num_v_heads: int,
@@ -199,9 +212,13 @@ def delta_rule_wy_plan(
     l2_norm_qk: bool = True,
     q_scale: Optional[float] = None,
     pad_slot_id: int = -1,
-    sram_capacity_bytes: int = 0,
+    sram_capacity_bytes: Optional[int] = None,
 ) -> DeltaWyPlanInfo:
-    """Pure-host query of GaudiRT DeltaRule Scalar WY chunked prefill plan (SRAM & op budgets)."""
+    """Pure-host query of GaudiRT DeltaRule Scalar WY chunked prefill plan (SRAM & op budgets).
+
+    Pass ``sram_capacity_bytes=None`` for the default 48 MiB SRAM capacity; explicit ``0`` means 0 B.
+    """
+    sram_arg = _encode_sram_capacity(sram_capacity_bytes)
     cfg = _build_delta_rule_config(
         num_k_heads=num_k_heads,
         num_v_heads=num_v_heads,
@@ -220,7 +237,7 @@ def delta_rule_wy_plan(
             ctypes.byref(cfg),
             ctypes.c_uint32(num_tokens),
             ctypes.c_uint32(batch_size),
-            ctypes.c_uint64(sram_capacity_bytes),
+            ctypes.c_uint64(sram_arg),
             ctypes.byref(info),
         )
     )
@@ -1399,9 +1416,14 @@ def moe_plan(
     routed_scale: float = 1.0,
     clamp_limit: float = 0.0,
     out_dtype: Any = "bfloat16",
-    sram_capacity_bytes: int = 0,
+    sram_capacity_bytes: Optional[int] = None,
 ) -> MoePlanInfo:
-    """Pure-host query of GaudiRT MoE execution plan (engine selection, SRAM/HBM workspace sizes)."""
+    """Pure-host query of GaudiRT MoE execution plan (engine selection, SRAM/HBM workspace sizes).
+
+    Pass ``sram_capacity_bytes=None`` for the default 48 MiB SRAM capacity; explicit ``0`` means
+    0 bytes of SRAM (pure-HBM workspace planning).
+    """
+    sram_arg = _encode_sram_capacity(sram_capacity_bytes)
     cfg = _build_moe_config(
         num_tokens=num_tokens,
         hidden_dim=hidden_dim,
@@ -1424,7 +1446,7 @@ def moe_plan(
     check_status(
         get_lib().fig_moe_plan_query(
             ctypes.byref(cfg),
-            ctypes.c_uint64(sram_capacity_bytes),
+            ctypes.c_uint64(sram_arg),
             ctypes.byref(info),
         )
     )
@@ -1566,20 +1588,14 @@ def moe_block(
         out_dtype=eff_odt,
     )
 
-    # Validate caller HBM workspace capacity when plan requires HBM scratch
-    if hbm_workspace is not None and ws_nb is not None:
-        lib = get_lib()
-        q_fn = getattr(lib, "fig_moe_plan_query", None)
-        if q_fn is not None:
-            pinfo = FigMoePlanInfo()
-            sram_used_fn = getattr(lib, "fig_context_sram_used", None)
-            sram_used = int(sram_used_fn(eff_ctx.handle)) if sram_used_fn is not None else 0
-            sram_rem = max(0, eff_ctx.sram_capacity - sram_used)
-            if q_fn(ctypes.byref(cfg), ctypes.c_uint64(sram_rem), ctypes.byref(pinfo)) == 0:
-                if pinfo.fits_in_sram == 0 and ws_nb < int(pinfo.workspace_bytes):
-                    raise ValueError(
-                        f"{op}: hbm_workspace too small ({ws_nb} < required {int(pinfo.workspace_bytes)} bytes)"
-                    )
+    # Pass exact known workspace capacity to C++ for single-point validation against
+    # the aligned remaining-SRAM plan (zero duplicated planning in Python).
+    if hbm_workspace is None:
+        ws_bytes_arg = 0
+    elif ws_nb is not None:
+        ws_bytes_arg = int(ws_nb)
+    else:
+        ws_bytes_arg = FIG_UNKNOWN_BYTES
 
     check_status(
         get_lib().fig_moe_block(
@@ -1595,6 +1611,7 @@ def moe_block(
             res_addr,
             o_addr,
             ws_addr,
+            ctypes.c_uint64(ws_bytes_arg),
         )
     )
     eff_ctx._pin_op_owners((x_own, wr_own, cb_own, w13_own, w13s_own, w2_own, w2s_own, res_own, o_own, ws_own))

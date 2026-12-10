@@ -8,6 +8,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Out-of-band sentinel for default 48 MiB on-chip SRAM capacity in plan queries.
+// Literal 0 always means 0 bytes of available SRAM (e.g., pure-HBM MoE planning).
+#define FIG_SRAM_CAPACITY_DEFAULT UINT64_MAX
+
+// Out-of-band sentinel for unknown caller buffer capacity (e.g., unshaped PatchParam
+// or bare raw pointer; PatchParams remain validated on graph set_addr()).
+#define FIG_UNKNOWN_BYTES UINT64_MAX
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -272,7 +280,8 @@ int32_t fig_build_append_slots(uint32_t batch_size,
                                int32_t* out_slots);
 
 // Pure-host query of GaudiRT DeltaRule Scalar WY chunked prefill plan (SRAM & op budgets).
-// Pass sram_capacity_bytes == 0 to use the default 48 MiB SRAM capacity.
+// Pass FIG_SRAM_CAPACITY_DEFAULT (UINT64_MAX) for the default 48 MiB SRAM capacity;
+// literal 0 means 0 bytes of available SRAM.
 int32_t fig_delta_rule_wy_plan_query(const fig_delta_rule_config_t* cfg,
                                      uint32_t num_tokens,
                                      uint32_t batch_size,
@@ -280,7 +289,8 @@ int32_t fig_delta_rule_wy_plan_query(const fig_delta_rule_config_t* cfg,
                                      fig_delta_wy_plan_info_t* out_info);
 
 // Pure-host query of GaudiRT MoE execution plan (engine selection, SRAM/HBM workspace sizes).
-// Pass sram_capacity_bytes == 0 to use the default 48 MiB SRAM capacity.
+// Pass FIG_SRAM_CAPACITY_DEFAULT (UINT64_MAX) for the default 48 MiB SRAM capacity;
+// literal 0 always means 0 bytes of available SRAM (pure-HBM mode).
 int32_t fig_moe_plan_query(const fig_moe_config_t* cfg,
                            uint64_t sram_capacity_bytes,
                            fig_moe_plan_info_t* out_info);
@@ -624,6 +634,9 @@ int32_t fig_gated_mul_add(fig_context_t* ctx,
                           uint32_t dtype,
                           uint32_t gate_dtype);
 
+// hbm_workspace_bytes: exact byte capacity of `hbm_workspace` (0 if absent;
+// FIG_UNKNOWN_BYTES only for unshaped PatchParams / raw pointers without known size).
+// Capacity is validated in C++ against the single aligned remaining-SRAM plan before launch/capture.
 int32_t fig_moe_block(fig_context_t* ctx,
                       const fig_moe_config_t* cfg,
                       fig_addr_t x_bf16,
@@ -635,7 +648,8 @@ int32_t fig_moe_block(fig_context_t* ctx,
                       fig_addr_t w2_scale,
                       fig_addr_t residual,
                       fig_addr_t out,
-                      fig_addr_t hbm_workspace);
+                      fig_addr_t hbm_workspace,
+                      uint64_t hbm_workspace_bytes);
 
 #ifdef __cplusplus
 }  // extern "C"

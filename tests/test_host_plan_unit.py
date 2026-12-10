@@ -979,6 +979,29 @@ def test_host_moe_plan_query_bf16_and_mxfp4():
     assert p_mx_pre.local_experts == 64
     assert p_mx_pre.mme_cap > 0 and p_mx_pre.mme_num_tiles > 0
 
+    # 2b. Exact out-of-band SRAM capacity contract (0 B == literal 0 B pure-HBM, NOT 48 MiB!)
+    #     Regression table for BF16 T=256, H=2048, I=768, E=128, top_k=8:
+    p_0 = fig.moe_plan(256, 2048, 768, 128, 8, quant_mode="bf16", sram_capacity_bytes=0)
+    p_1 = fig.moe_plan(256, 2048, 768, 128, 8, quant_mode="bf16", sram_capacity_bytes=1)
+    p_48m = fig.moe_plan(256, 2048, 768, 128, 8, quant_mode="bf16", sram_capacity_bytes=48 * 1024 * 1024)
+    p_def = fig.moe_plan(256, 2048, 768, 128, 8, quant_mode="bf16", sram_capacity_bytes=None)
+    assert p_0.fits_in_sram is False and p_0.sram_workspace_bytes == 0 and p_0.workspace_bytes == 23_773_184
+    assert p_1.fits_in_sram is False and p_1.sram_workspace_bytes == 0 and p_1.workspace_bytes == 23_773_184
+    assert p_48m.fits_in_sram is True and p_48m.sram_workspace_bytes == 23_773_184
+    assert p_def.fits_in_sram is True and p_def.sram_workspace_bytes == 23_773_184
+    assert (0 if p_0.fits_in_sram else p_0.workspace_bytes) == 23_773_184
+    assert (0 if p_1.fits_in_sram else p_1.workspace_bytes) == 23_773_184
+    assert (0 if p_48m.fits_in_sram else p_48m.workspace_bytes) == 0
+    assert (0 if p_def.fits_in_sram else p_def.workspace_bytes) == 0
+
+    # DeltaRule WY plan also treats explicit 0 B literally (no silent fallback to 48 MiB).
+    with pytest.raises(ValueError, match="sram_capacity_bytes"):
+        fig.delta_rule_wy_plan(16, 48, 128, 128, 4, 128, 1, sram_capacity_bytes=0)
+    with pytest.raises(ValueError, match="sram_capacity_bytes"):
+        fig.moe_plan(1, 2560, 640, 512, 10, sram_capacity_bytes=-1)
+    with pytest.raises(ValueError, match="sram_capacity_bytes"):
+        fig.delta_rule_wy_plan(16, 48, 128, 128, 4, 128, 1, sram_capacity_bytes=-1)
+
     # 3. Fail-fast validation guards
     with pytest.raises(ValueError):
         fig.moe_plan(1, 2560, 640, 512, 10, quant_mode="bad_quant")
@@ -1075,10 +1098,14 @@ def test_recording_stub_new_composable_ops_validation(monkeypatch):
             calls.append(("gated_mul_add", int(rows.value), int(cols.value), int(sig.value), int(row_sc.value), int(r.addr != 0)))
             return _capi.FIG_OK
 
-        def fig_moe_block(self, ctx, cfg_p, x, wr, cb, w13, w13s, w2, w2s, res, out, ws):
+        def fig_moe_block(self, ctx, cfg_p, x, wr, cb, w13, w13s, w2, w2s, res, out, ws, ws_bytes):
             c = cfg_p._obj
-            calls.append(("moe_block", int(c.num_tokens), int(c.hidden_dim), int(c.inter_dim), int(c.num_experts), int(c.top_k), int(c.quant_mode)))
+            wb = int(ws_bytes.value if hasattr(ws_bytes, "value") else ws_bytes)
+            calls.append(("moe_block", int(c.num_tokens), int(c.hidden_dim), int(c.inter_dim), int(c.num_experts), int(c.top_k), int(c.quant_mode), wb))
             return _capi.FIG_OK
+
+        def fig_moe_plan_query(self, *args, **kwargs):
+            raise AssertionError("moe_block must NOT call fig_moe_plan_query from Python (single-point C++ planning)")
 
     stub = OpStubLib()
     for mod in (_capi, "flashinfer_gaudi.device", "flashinfer_gaudi.ops"):
@@ -1124,12 +1151,16 @@ def test_recording_stub_new_composable_ops_validation(monkeypatch):
     with pytest.raises(ValueError, match="gate"):
         fig.gated_mul_add(x, ctx.empty((4, 8), dtype="bfloat16"), norm, gate_is_row_scalar=False)
 
-    # MoE BF16 & MXFP4 validation
+    # MoE BF16 & MXFP4 validation (verifies exact hbm_workspace_bytes forwarding & 0 redundant Python queries)
     wr = ctx.empty((8, 256), dtype="bfloat16")
     w13_bf = ctx.empty((8, 256, 256), dtype="bfloat16")
     w2_bf = ctx.empty((8, 128, 256), dtype="bfloat16")
     fig.moe_block(x, wr, w13_bf, w2_bf, norm, top_k=2, residual=res, quant_mode="bf16")
-    assert calls[-1] == ("moe_block", 4, 256, 128, 8, 2, _capi.FIG_MOE_QUANT_BF16)
+    assert calls[-1] == ("moe_block", 4, 256, 128, 8, 2, _capi.FIG_MOE_QUANT_BF16, 0)
+
+    ws_exact = ctx.empty((4096,), dtype="uint8")
+    fig.moe_block(x, wr, w13_bf, w2_bf, norm, top_k=2, hbm_workspace=ws_exact, quant_mode="bf16")
+    assert calls[-1] == ("moe_block", 4, 256, 128, 8, 2, _capi.FIG_MOE_QUANT_BF16, 4096)
 
     w13_mx = ctx.empty((8, 256, 128), dtype="uint8")
     w13s_mx = ctx.empty((8, 8, 256), dtype="uint8")
@@ -1140,7 +1171,7 @@ def test_recording_stub_new_composable_ops_validation(monkeypatch):
         w13_scale=w13s_mx, w2_scale=w2s_mx, quant_mode="mxfp4",
         scoring_mode="sqrt_softplus", routed_scale=1.5, clamp_limit=10.0,
     )
-    assert calls[-1] == ("moe_block", 4, 256, 128, 8, 2, _capi.FIG_MOE_QUANT_MXFP4)
+    assert calls[-1] == ("moe_block", 4, 256, 128, 8, 2, _capi.FIG_MOE_QUANT_MXFP4, 0)
     with pytest.raises(ValueError, match="w13_scale and w2_scale are required"):
         fig.moe_block(x, wr, w13_mx, w2_mx, norm, top_k=2, quant_mode="mxfp4")
 
