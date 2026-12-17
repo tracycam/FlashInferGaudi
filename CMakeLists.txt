@@ -76,6 +76,30 @@ if(FLASHINFER_GAUDI_BUILD_DEVICE)
       --require-needed "libgaudirt_ops\\.so"
       --require-needed "libgaudirt\\.so"
   )
+
+  if(EXISTS "${GAUDIRT_BUILD_DIR}/libgaudirt_test_mock_scal.so"
+     AND EXISTS "${GAUDIRT_SOURCE_DIR}/tests/test_mock_scal.h")
+    add_executable(test_00_fig_prepared_op_fault tests/test_00_fig_prepared_op_fault.cpp)
+    target_include_directories(test_00_fig_prepared_op_fault PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/csrc"
+      "${GAUDIRT_SOURCE_DIR}/include"
+      "${GAUDIRT_SOURCE_DIR}/tests"
+    )
+    target_link_libraries(test_00_fig_prepared_op_fault PRIVATE
+      flashinfer_gaudi
+      "${GAUDIRT_C_LIB}"
+      dl
+      pthread
+    )
+    set_target_properties(test_00_fig_prepared_op_fault PROPERTIES
+      BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR};${GAUDIRT_BUILD_DIR}"
+    )
+    target_compile_options(test_00_fig_prepared_op_fault PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME test_00_fig_prepared_op_fault COMMAND test_00_fig_prepared_op_fault)
+    set_tests_properties(test_00_fig_prepared_op_fault PROPERTIES
+      ENVIRONMENT "LD_PRELOAD=${GAUDIRT_BUILD_DIR}/libgaudirt_test_mock_scal.so"
+    )
+  endif()
 else()
   # Pure-host build: zero Gaudi SDK / SCAL / hl-thunk required; tests the exact C++ planning code.
   add_library(flashinfer_gaudi SHARED
@@ -91,5 +115,10 @@ else()
     "${GAUDIRT_SOURCE_DIR}/src"
   )
 endif()
+
+add_test(
+  NAME test_00_no_post_submit_track_op
+  COMMAND sh -c "! grep -rnE '\\b(grt_context_track_op|track_op|track_fig_operands|record_submission|grt_context_destroy)\\s*\\(' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/"
+)
 
 target_compile_options(flashinfer_gaudi PRIVATE -Wall -Wextra)

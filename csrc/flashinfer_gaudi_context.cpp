@@ -68,7 +68,7 @@ void* fig_context_grt_handle(const fig_context_t* ctx) {
 
 void fig_context_destroy(fig_context_t* ctx) {
   if (!ctx) return;
-  grt_context_destroy(ctx->grt);
+  flashinfer_gaudi::detail::close_grt_context_logged(ctx->grt, "fig_context_destroy");
   delete ctx;
 }
 

@@ -99,9 +99,9 @@ int32_t submit_append_paged_kv(grt_context_t* grt,
                                uint32_t head_dim,
                                uint32_t max_num_pages,
                                uint32_t page_size,
-                               uint32_t kv_layout,
-                               std::vector<gaudirt::Buffer> temp_bufs = {}) {
+                               uint32_t kv_layout) {
   if (nnz == 0u) return FIG_OK;
+  gaudirt::capi::ContextLock lk(grt);
   auto& stream = gaudirt::capi::stream(grt);
   auto& cache = gaudirt::capi::kernel_cache(grt);
   if (!stream.is_capturing()) {
@@ -128,6 +128,19 @@ int32_t submit_append_paged_kv(grt_context_t* grt,
   }
   const gaudirt::ops::KvLayout lay =
       (kv_layout == FIG_KV_HND) ? gaudirt::ops::KvLayout::HND : gaudirt::ops::KvLayout::NHD;
+  const size_t kv_in_bytes = checked_mul_sz(
+      checked_mul_sz(nnz, num_kv_heads, "append_paged_kv"),
+      checked_mul_sz(head_dim, 2u, "append_paged_kv"),
+      "append_paged_kv");
+  const size_t slots_bytes = checked_mul_sz(nnz, sizeof(int32_t), "append_paged_kv");
+  const size_t cache_bytes = checked_mul_sz(
+      checked_mul_sz(static_cast<size_t>(max_slots64), num_kv_heads, "append_paged_kv"),
+      checked_mul_sz(head_dim, 2u, "append_paged_kv"),
+      "append_paged_kv");
+  PreparedOpScope prep_op(
+      grt,
+      {{key_addr, kv_in_bytes}, {value_addr, kv_in_bytes}, {dev_slots_addr, slots_bytes}},
+      {{k_cache_addr, cache_bytes}, {v_cache_addr, cache_bytes}});
   gaudirt::ops::kv_store_inplace(stream, cache,
                                  to_addr_ref(key_addr),
                                  to_addr_ref(value_addr),
@@ -137,27 +150,7 @@ int32_t submit_append_paged_kv(grt_context_t* grt,
                                  nnz, num_kv_heads, head_dim,
                                  static_cast<uint32_t>(max_slots64),
                                  lay, page_size);
-  if (stream.is_capturing()) {
-    const size_t kv_in_bytes = checked_mul_sz(
-        checked_mul_sz(nnz, num_kv_heads, "append_paged_kv"),
-        checked_mul_sz(head_dim, 2u, "append_paged_kv"),
-        "append_paged_kv");
-    const size_t slots_bytes = checked_mul_sz(nnz, sizeof(int32_t), "append_paged_kv");
-    const size_t cache_bytes = checked_mul_sz(
-        checked_mul_sz(static_cast<size_t>(max_slots64), num_kv_heads, "append_paged_kv"),
-        checked_mul_sz(head_dim, 2u, "append_paged_kv"),
-        "append_paged_kv");
-    track_fig_operands(
-        grt,
-        {{key_addr, kv_in_bytes}, {value_addr, kv_in_bytes}, {dev_slots_addr, slots_bytes}},
-        {{k_cache_addr, cache_bytes}, {v_cache_addr, cache_bytes}});
-  } else {
-    gaudirt::capi::record_submission(
-        grt,
-        /*read_addrs=*/{key_addr.addr, value_addr.addr, dev_slots_addr.addr},
-        /*write_addrs=*/{k_cache_addr.addr, v_cache_addr.addr},
-        std::move(temp_bufs));
-  }
+  prep_op.commit();
   return FIG_OK;
 }
 
@@ -189,7 +182,7 @@ struct fig_compiled_plan_t {
       lease = nullptr;
     }
     if (owner) {
-      grt_context_destroy(owner);
+      close_grt_context_logged(owner, "~fig_compiled_plan_t");
       owner = nullptr;
     }
   }
@@ -214,6 +207,7 @@ int32_t fig_compiled_plan_create(fig_context_t* ctx,
       throw std::invalid_argument("fig_compiled_plan_create: workspace_addr is null");
     }
     grt_context_t* grt = ctx->grt;
+    gaudirt::capi::ContextLock lk(grt);
     auto& stream = gaudirt::capi::stream(grt);
     auto& cache = gaudirt::capi::kernel_cache(grt);
     auto& sram = gaudirt::capi::sram_arena(grt);
@@ -294,6 +288,7 @@ int32_t fig_compiled_plan_update(fig_compiled_plan_t* plan,
   if (out_reused_graph) *out_reused_graph = 0u;
   try {
     grt_context_t* grt = plan->owner;
+    gaudirt::capi::ContextLock lk(grt);
     auto& stream = gaudirt::capi::stream(grt);
     auto& cache = gaudirt::capi::kernel_cache(grt);
     auto& sram = gaudirt::capi::sram_arena(grt);
@@ -407,22 +402,35 @@ int32_t fig_compiled_plan_run(fig_compiled_plan_t* plan,
   }
   try {
     grt_context_t* grt = plan->owner;
+    gaudirt::capi::ContextLock lk(grt);
     auto& stream = gaudirt::capi::stream(grt);
     if (stream.is_capturing()) {
       throw std::runtime_error(
           "fig_compiled_plan_run: cannot launch CompiledAttention during active capture; "
           "use wrapper.record() for single-segment plans or run multi-segment plans outside capture");
     }
-    plan->compiled.launch_paged(stream,
-                                q_addr,
-                                k_cache_addr,
-                                v_cache_addr,
-                                plan->workspace_addr,
-                                out_addr);
-    plan->last_run_ev = gaudirt::capi::record_submission(
-        grt,
-        /*read_addrs=*/{q_addr, k_cache_addr, v_cache_addr, plan->workspace_addr},
-        /*write_addrs=*/{out_addr});
+    const fig_addr_t q_ref{q_addr, 0ull, 0u, 0ll};
+    const fig_addr_t k_ref{k_cache_addr, 0ull, 0u, 0ll};
+    const fig_addr_t v_ref{v_cache_addr, 0ull, 0u, 0ll};
+    const fig_addr_t ws_ref{plan->workspace_addr, 0ull, 0u, 0ll};
+    const fig_addr_t out_ref{out_addr, 0ull, 0u, 0ll};
+    {
+      PreparedOpScope prep_op(
+          grt,
+          {{q_ref, q_addr ? 1u : 0u},
+           {k_ref, k_cache_addr ? 1u : 0u},
+           {v_ref, v_cache_addr ? 1u : 0u},
+           {ws_ref, plan->workspace_addr ? (plan->workspace_used_bytes ? plan->workspace_used_bytes : 1u) : 0u}},
+          {{out_ref, out_addr ? 1u : 0u}});
+      plan->compiled.launch_paged(stream,
+                                  q_addr,
+                                  k_cache_addr,
+                                  v_cache_addr,
+                                  plan->workspace_addr,
+                                  out_addr);
+      prep_op.commit();
+    }
+    plan->last_run_ev = stream.record();
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
@@ -441,6 +449,7 @@ int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
   }
   try {
     grt_context_t* grt = plan->owner;
+    gaudirt::capi::ContextLock lk(grt);
     auto& stream = gaudirt::capi::stream(grt);
     auto& cache = gaudirt::capi::kernel_cache(grt);
     auto& sram = gaudirt::capi::sram_arena(grt);
@@ -457,15 +466,6 @@ int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
       throw UnsupportedError(oss.str());
     }
     const fig_addr_t ws_ref{plan->workspace_addr, 0ull, 0u, 0ll};
-    gaudirt::ops::batch_paged_attention_sram(
-        stream, cache, sram, plan->built_plan,
-        to_addr_ref(q_addr),
-        to_addr_ref(k_cache_addr),
-        to_addr_ref(v_cache_addr),
-        to_addr_ref(ws_ref),
-        plan->max_slots,
-        to_addr_ref(out_addr));
-
     const auto& scfg = plan->built_plan.shared_cfg;
     const size_t q_bytes = checked_mul_sz(
         checked_mul_sz(plan->built_plan.total_q_tokens, scfg.num_q_heads, "compiled_plan_record"),
@@ -475,14 +475,25 @@ int32_t fig_compiled_plan_record(fig_compiled_plan_t* plan,
         checked_mul_sz(plan->max_slots, scfg.num_kv_heads, "compiled_plan_record"),
         checked_mul_sz(scfg.head_dim, 2u, "compiled_plan_record"),
         "compiled_plan_record");
-    track_fig_operands(
-        grt,
-        {{q_addr, q_bytes},
-         {k_cache_addr, kv_bytes},
-         {v_cache_addr, kv_bytes},
-         {ws_ref, plan->workspace_used_bytes}},
-        {{out_addr, q_bytes}},
-        plan->built_plan.max_sram_bytes_required);
+    {
+      PreparedOpScope prep_op(
+          grt,
+          {{q_addr, q_bytes},
+           {k_cache_addr, kv_bytes},
+           {v_cache_addr, kv_bytes},
+           {ws_ref, plan->workspace_used_bytes}},
+          {{out_addr, q_bytes}},
+          plan->built_plan.max_sram_bytes_required);
+      gaudirt::ops::batch_paged_attention_sram(
+          stream, cache, sram, plan->built_plan,
+          to_addr_ref(q_addr),
+          to_addr_ref(k_cache_addr),
+          to_addr_ref(v_cache_addr),
+          to_addr_ref(ws_ref),
+          plan->max_slots,
+          to_addr_ref(out_addr));
+      prep_op.commit();
+    }
     if (plan->lease) {
       check_grt_throw(grt_lease_attach_to_capture(grt, plan->lease));
     }
@@ -552,13 +563,14 @@ int32_t fig_append_paged_kv_host_slots(fig_context_t* ctx,
           "upload slots before capture and call append_paged_kv_cache_with_slots()");
     }
     (void)grt_context_poll_completed_seq(grt);
-    auto& dev = gaudirt::capi::device(grt);
-    const size_t bytes = static_cast<size_t>(nnz) * sizeof(int32_t);
-    gaudirt::Buffer slots_buf = dev.alloc_hbm(bytes);
-    const uint64_t slots_addr = slots_buf.addr();
-    dev.copy_h2d(slots_addr, host_slots, bytes);
-    std::vector<gaudirt::Buffer> temps;
-    temps.push_back(std::move(slots_buf));
+    const size_t bytes = checked_mul_sz(nnz, sizeof(int32_t), "fig_append_paged_kv_host_slots");
+    grt_buffer_t* raw_slots = nullptr;
+    check_grt_throw(grt_buffer_alloc(grt, bytes, &raw_slots));
+    ScopedGrtBuffer slots_buf(raw_slots);
+    const uint64_t slots_addr = grt_buffer_addr(slots_buf.get());
+    check_grt_throw(grt_copy_h2d(grt, slots_addr, host_slots, bytes));
+    // `submit_append_paged_kv` prepares retention on `slots_buf` via `grt`'s buffer registry
+    // before launch, so releasing `slots_buf` on return keeps HBM alive until completion/close.
     return submit_append_paged_kv(
         grt,
         fig_addr_t{key_addr, 0ull, 0u, 0ll},
@@ -568,7 +580,7 @@ int32_t fig_append_paged_kv_host_slots(fig_context_t* ctx,
         fig_addr_t{k_cache_addr, 0ull, 0u, 0ll},
         fig_addr_t{v_cache_addr, 0ull, 0u, 0ll},
         num_kv_heads, head_dim,
-        max_num_pages, page_size, kv_layout, std::move(temps));
+        max_num_pages, page_size, kv_layout);
   } catch (const std::exception& e) {
     return translate_exception(e);
   }
@@ -589,6 +601,7 @@ int32_t fig_paged_attention_dynamic(fig_context_t* ctx,
   }
   try {
     grt_context_t* grt = ctx->grt;
+    gaudirt::capi::ContextLock lk(grt);
     auto& stream = gaudirt::capi::stream(grt);
     auto& cache = gaudirt::capi::kernel_cache(grt);
     auto& sram = gaudirt::capi::sram_arena(grt);
@@ -630,19 +643,6 @@ int32_t fig_paged_attention_dynamic(fig_context_t* ctx,
     const size_t aligned_rem = (rem_sram >= 256u) ? (rem_sram & ~size_t{255u}) : 0u;
     const auto plan = gaudirt::ops::AttentionPlan::plan_auto(acfg, aligned_rem);
 
-    gaudirt::ops::paged_attention_dynamic_sram(
-        stream, cache, sram, plan, cfg->batch_size,
-        to_addr_ref(q_addr),
-        to_addr_ref(k_cache_addr),
-        to_addr_ref(v_cache_addr),
-        to_addr_ref(block_tables_addr),
-        cfg->max_blocks_per_seq,
-        to_addr_ref(seq_lens_addr),
-        cfg->page_size,
-        cfg->max_num_pages,
-        to_addr_ref(out_addr),
-        cfg->derive_q_start != 0u);
-
     const size_t q_bytes = checked_mul_sz(
         checked_mul_sz(static_cast<size_t>(cfg->batch_size) * cfg->q_len, cfg->num_qo_heads, "paged_attention_dynamic"),
         checked_mul_sz(cfg->head_dim, 2u, "paged_attention_dynamic"),
@@ -656,7 +656,7 @@ int32_t fig_paged_attention_dynamic(fig_context_t* ctx,
         sizeof(int32_t), "paged_attention_dynamic");
     const size_t sl_bytes = checked_mul_sz(
         cfg->batch_size, sizeof(int32_t), "paged_attention_dynamic");
-    track_fig_operands(
+    PreparedOpScope prep_op(
         grt,
         {{q_addr, q_bytes},
          {k_cache_addr, kv_bytes},
@@ -665,6 +665,19 @@ int32_t fig_paged_attention_dynamic(fig_context_t* ctx,
          {seq_lens_addr, sl_bytes}},
         {{out_addr, q_bytes}},
         plan.sram_bytes_required);
+    gaudirt::ops::paged_attention_dynamic_sram(
+        stream, cache, sram, plan, cfg->batch_size,
+        to_addr_ref(q_addr),
+        to_addr_ref(k_cache_addr),
+        to_addr_ref(v_cache_addr),
+        to_addr_ref(block_tables_addr),
+        cfg->max_blocks_per_seq,
+        to_addr_ref(seq_lens_addr),
+        cfg->page_size,
+        cfg->max_num_pages,
+        to_addr_ref(out_addr),
+        cfg->derive_q_start != 0u);
+    prep_op.commit();
     return FIG_OK;
   } catch (const std::exception& e) {
     return translate_exception(e);
