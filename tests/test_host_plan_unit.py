@@ -985,14 +985,30 @@ def test_host_moe_plan_query_bf16_and_mxfp4():
     p_1 = fig.moe_plan(256, 2048, 768, 128, 8, quant_mode="bf16", sram_capacity_bytes=1)
     p_48m = fig.moe_plan(256, 2048, 768, 128, 8, quant_mode="bf16", sram_capacity_bytes=48 * 1024 * 1024)
     p_def = fig.moe_plan(256, 2048, 768, 128, 8, quant_mode="bf16", sram_capacity_bytes=None)
-    assert p_0.fits_in_sram is False and p_0.sram_workspace_bytes == 0 and p_0.workspace_bytes == 23_773_184
-    assert p_1.fits_in_sram is False and p_1.sram_workspace_bytes == 0 and p_1.workspace_bytes == 23_773_184
-    assert p_48m.fits_in_sram is True and p_48m.sram_workspace_bytes == 23_773_184
-    assert p_def.fits_in_sram is True and p_def.sram_workspace_bytes == 23_773_184
-    assert (0 if p_0.fits_in_sram else p_0.workspace_bytes) == 23_773_184
-    assert (0 if p_1.fits_in_sram else p_1.workspace_bytes) == 23_773_184
-    assert (0 if p_48m.fits_in_sram else p_48m.workspace_bytes) == 0
-    assert (0 if p_def.fits_in_sram else p_def.workspace_bytes) == 0
+    # HybridMme includes one 256-byte predicate line for this geometry.
+    expected_bytes = 23_773_440
+    for plan in (p_0, p_1):
+        assert plan.fits_in_sram is False
+        assert plan.sram_workspace_bytes == 0
+        assert plan.workspace_bytes == expected_bytes
+    for plan in (p_48m, p_def):
+        assert plan.fits_in_sram is True
+        assert plan.sram_workspace_bytes == plan.workspace_bytes == expected_bytes
+
+    # Hold the algorithm fixed at the boundary. Auto may select VpuStreaming.
+    def hybrid_plan(capacity):
+        return fig.moe_plan(
+            256, 2048, 768, 128, 8, quant_mode="bf16", exec_mode="hybrid_mme",
+            sram_capacity_bytes=capacity,
+        )
+
+    exact = hybrid_plan(expected_bytes)
+    short = hybrid_plan(expected_bytes - 1)
+    assert exact.fits_in_sram is True
+    assert exact.sram_workspace_bytes == expected_bytes
+    assert short.fits_in_sram is False
+    assert short.sram_workspace_bytes <= expected_bytes - 1
+    assert short.workspace_bytes > 0
 
     # DeltaRule WY plan also treats explicit 0 B literally (no silent fallback to 48 MiB).
     with pytest.raises(ValueError, match="sram_capacity_bytes"):
