@@ -211,7 +211,7 @@ int main() {
     CHECK(grt_context_sync(grt) == GRT_OK);
     CHECK(ctrl->free_buf_calls - f0 == 3u);
     fig_context_destroy(fctx);
-    CHECK(grt_context_close(grt) == GRT_OK);
+    CHECK(grt_context_close_v2(grt, nullptr) == GRT_OK);
   }
   std::printf("  PASS [2]: fig_gemm post-submit bad_alloc sweep\n");
 

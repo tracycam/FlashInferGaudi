@@ -118,7 +118,7 @@ endif()
 
 add_test(
   NAME test_00_no_post_submit_track_op
-  COMMAND sh -c "! grep -rnE '\\b(grt_context_track_op|track_op|track_fig_operands|record_submission|grt_context_destroy)\\s*\\(' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/"
+  COMMAND sh -c "! grep -rnE '\\b(grt_context_track_op|track_op|track_fig_operands|record_submission|grt_context_destroy|grt_context_close|grt_host_unregister|grt_host_unregister_v2|grt_op_verify_tree_sample)\\s*\\(' ${CMAKE_CURRENT_SOURCE_DIR}/csrc/"
 )
 
 target_compile_options(flashinfer_gaudi PRIVATE -Wall -Wextra)
